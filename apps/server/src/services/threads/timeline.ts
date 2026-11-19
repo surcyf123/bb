@@ -74,6 +74,7 @@ import {
   getLatestCompletedThreadContextClearSequence,
   getThreadConversationOutlineRecord,
   getThreadEventRewriteGeneration,
+  getThreadEventStructuralGeneration,
   isTimelineCursorSequencePresent,
   listStoredConversationOutlineEventRows,
   listStoredRootConversationOutlineEventRows,
@@ -2202,7 +2203,7 @@ function buildConversationOutlineCheckpointKey(
 ): string {
   return JSON.stringify([
     CONVERSATION_OUTLINE_PROJECTION_VERSION,
-    getThreadEventRewriteGeneration(thread.id),
+    getThreadEventStructuralGeneration(thread.id),
     thread.providerId,
     options.providerDisplayName ?? null,
     options.completedTurnDisplay,
