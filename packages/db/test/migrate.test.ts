@@ -1650,6 +1650,44 @@ function deleteDeferredCleanupMigrationRows(db: DbConnection): void {
     );
 }
 
+function createThreadForMigrationTest(db: DbConnection) {
+  const host = upsertHost(db, noopNotifier, {
+    id: "host-fork-upgrade",
+    name: "Migration Host",
+  });
+  const { project } = createProject(db, noopNotifier, {
+    name: "Migration Project",
+    source: { type: "local_path", hostId: host.id, path: "/tmp/fork-upgrade" },
+  });
+  const thread = createThread(db, noopNotifier, {
+    createdByUserId: getOwnerUserId(db),
+    projectId: project.id,
+    providerId: "codex",
+  });
+  return { host, thread };
+}
+
+function rewindToFork0501(db: DbConnection, firstMissingWhen: number): void {
+  rewindMachineTeardownRecoveryColumns(db);
+  rewindPluginSourceInstalls(db);
+  dropAccessCredentialsTable(db);
+  dropPluginMarketplaceEnabledColumn(db);
+  dropQueuedMessageRecheckAtColumn(db);
+  dropProjectFolderSchema(db);
+  dropForkHistoryCopyIndex(db);
+  dropEnvironmentHoldColumns(db);
+  dropThreadSearchOrderIndex(db);
+  rewindThreadFailureKindColumn(db);
+  rewindHostOwnerThreadColumn(db);
+  rewindHostMachineKindColumns(db);
+  rewindThreadPurgeStartedColumn(db);
+  dropQueuedMessageSourcesAndCompactFirstColumns(db);
+  dropServerAccessRouteTables(db);
+  db.$client
+    .prepare("DELETE FROM __drizzle_migrations WHERE created_at >= ?")
+    .run(firstMissingWhen);
+}
+
 describe("migrate", () => {
   beforeAll(() => {
     prepareMigratedConnectionTemplate();
@@ -4145,6 +4183,14 @@ describe("migrate", () => {
           coalescedNoticesMigrationWhen,
           requestIndexMigrationWhen,
         );
+      db.$client.exec(
+        "ALTER TABLE threads DROP COLUMN permission_mode_override",
+      );
+      db.$client
+        .prepare<[number]>(
+          "DELETE FROM __drizzle_migrations WHERE created_at > ?",
+        )
+        .run(requestIndexMigrationWhen);
       db.$client
         .prepare<InsertMigrationParameters>(
           "INSERT INTO __drizzle_migrations (hash, created_at) VALUES (?, ?)",
@@ -4170,6 +4216,64 @@ describe("migrate", () => {
       expect(queuedColumns).toContain("delivery_mode");
       expect(queuedColumns).toContain("coalesce_key");
       expect(queuedColumns).toContain("coalesce_state");
+    } finally {
+      closeConnection(db);
+    }
+  });
+
+  it("upgrades a 0.50.1 fork database and keeps saved permission modes", () => {
+    const db = createConnection(":memory:");
+    const forkRows = [1793496495398, 1795116000000, 1796145126139];
+    const upstreamBehindForkRows = 1795043705022;
+
+    try {
+      migrate(db);
+      const { host, thread } = createThreadForMigrationTest(db);
+      const other = createThread(db, noopNotifier, {
+        createdByUserId: getOwnerUserId(db),
+        projectId: thread.projectId,
+        providerId: "codex",
+      });
+      rewindToFork0501(db, upstreamBehindForkRows);
+      db.$client.exec("ALTER TABLE threads ADD permission_mode_override text");
+      db.$client
+        .prepare("UPDATE threads SET permission_mode_override = ? WHERE id = ?")
+        .run("readonly", thread.id);
+      for (const createdAt of forkRows) {
+        db.$client
+          .prepare<InsertMigrationParameters>(
+            "INSERT INTO __drizzle_migrations (hash, created_at) VALUES (?, ?)",
+          )
+          .run(`fork-${createdAt}`, createdAt);
+      }
+
+      migrate(db);
+      migrate(db);
+
+      const modes = db.$client
+        .prepare<[], { id: string; mode: string | null }>(
+          "SELECT id, permission_mode_override AS mode FROM threads",
+        )
+        .all();
+      expect(new Map(modes.map((row) => [row.id, row.mode]))).toEqual(
+        new Map([
+          [thread.id, "readonly"],
+          [other.id, null],
+        ]),
+      );
+      expect(
+        db.$client
+          .prepare("SELECT held_by FROM environments LIMIT 1")
+          .all(),
+      ).toEqual([]);
+      expect(
+        db.$client
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE name = 'bb_staged_thread_permission_modes'",
+          )
+          .all(),
+      ).toEqual([]);
+      expect(host.id).toBe("host-fork-upgrade");
     } finally {
       closeConnection(db);
     }

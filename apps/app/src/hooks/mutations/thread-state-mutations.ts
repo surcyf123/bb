@@ -35,6 +35,7 @@ import {
   type ThreadListMutationTransaction,
 } from "../cache-owners/thread-state-cache-owner";
 import { coreThreadMutations } from "./thread-mutation-batcher";
+import { threadDefaultExecutionOptionsQueryKey } from "../queries/query-keys";
 
 interface ThreadMutationRequest {
   id: string;
@@ -112,6 +113,11 @@ export function updateThreadMutationOptions(
         request,
         transaction: context,
       });
+      if (request.permissionMode !== undefined) {
+        void queryClient.invalidateQueries({
+          queryKey: threadDefaultExecutionOptionsQueryKey(request.id),
+        });
+      }
     },
   });
 }

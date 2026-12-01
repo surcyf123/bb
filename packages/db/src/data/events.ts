@@ -2129,63 +2129,45 @@ const openTurnInputCaches = new WeakMap<
   Map<string, OpenTurnInputCacheEntry>
 >();
 
-function listLatestThreadSequences(
-  db: DbQueryConnection,
-  threadIds: readonly string[],
-): Map<string, number> {
-  const rows = queryInSqliteVariableBatches({
-    dedupeKey: (threadId) => threadId,
-    fixedVariableCount: 0,
-    queryBatch: (batch) =>
-      db.all<{ threadId: string; latestSequence: number | null }>(sql`
-        SELECT requested.column1 AS threadId, (
-          SELECT MAX(latest.sequence)
-          FROM ${events} AS latest INDEXED BY events_thread_sequence_idx
-          WHERE latest.thread_id = requested.column1
-        ) AS latestSequence
-        FROM (VALUES ${sql.join(
-          batch.map((threadId) => sql`(${threadId})`),
-          sql`, `,
-        )}) AS requested
-      `),
-    values: threadIds,
-    variableCountPerValue: 1,
-  });
-  return new Map(rows.map((row) => [row.threadId, row.latestSequence ?? -1]));
-}
+const prepareLatestThreadInterruption = (db: DbQueryConnection) =>
+  db
+    .select({ sequence: max(events.sequence) })
+    .from(sql`${events} INDEXED BY events_thread_type_sequence_idx`)
+    .where(
+      and(
+        eq(events.threadId, placeholder("threadId")),
+        eq(events.type, "system/thread/interrupted"),
+      ),
+    )
+    .prepare();
 
-function getLatestThreadInterruptionSequence(
-  db: DbQueryConnection,
-  threadId: string,
-): number {
-  const row = db.get<{ sequence: number | null }>(sql`
-    SELECT MAX(sequence) AS sequence
-    FROM ${events} INDEXED BY events_thread_type_sequence_idx
-    WHERE thread_id = ${threadId} AND type = 'system/thread/interrupted'
-  `);
-  return row?.sequence ?? -1;
-}
+const prepareCompletedTurnExists = (db: DbQueryConnection) =>
+  db
+    .select({ one: sql<number>`1` })
+    .from(
+      sql`${events} INDEXED BY events_thread_turn_type_item_sequence_idx`,
+    )
+    .where(
+      and(
+        eq(events.threadId, placeholder("threadId")),
+        eq(events.turnId, placeholder("turnId")),
+        eq(events.type, "turn/completed"),
+      ),
+    )
+    .limit(1)
+    .prepare();
 
 function listCompletedTurnIds(
   db: DbQueryConnection,
   threadId: string,
   turnIds: readonly string[],
 ): Set<string> {
-  const rows = queryInSqliteVariableBatches({
-    dedupeKey: (turnId) => turnId,
-    fixedVariableCount: 1,
-    queryBatch: (batch) =>
-      db.all<{ turnId: string }>(sql`
-        SELECT DISTINCT turn_id AS turnId
-        FROM ${events} INDEXED BY events_thread_turn_type_item_sequence_idx
-        WHERE thread_id = ${threadId}
-          AND ${inArray(events.turnId, [...batch])}
-          AND type = 'turn/completed'
-      `),
-    values: turnIds,
-    variableCountPerValue: 1,
-  });
-  return new Set(rows.map((row) => row.turnId));
+  const completed = prepareCachedQuery(db, prepareCompletedTurnExists);
+  return new Set(
+    [...new Set(turnIds)].filter(
+      (turnId) => completed.get({ threadId, turnId }) !== undefined,
+    ),
+  );
 }
 
 export function listOpenTurnInputAcceptedRowsByThreadIds(
@@ -2199,7 +2181,12 @@ export function listOpenTurnInputAcceptedRowsByThreadIds(
     cache = new Map();
     openTurnInputCaches.set(db, cache);
   }
-  const latestSequences = listLatestThreadSequences(db, threadIds);
+  const latestSequences = new Map(
+    threadIds.map((threadId) => [
+      threadId,
+      getLatestThreadSequence(db, { threadId }),
+    ]),
+  );
   const rows: StoredEventRow[] = [];
   const uncachedThreadIds: string[] = [];
   for (const threadId of threadIds) {
@@ -2214,10 +2201,10 @@ export function listOpenTurnInputAcceptedRowsByThreadIds(
       continue;
     }
     if (entry.throughSequence < latestSequence) {
-      const interruptionSequence = getLatestThreadInterruptionSequence(
-        db,
-        threadId,
-      );
+      const interruptionSequence =
+        prepareCachedQuery(db, prepareLatestThreadInterruption).get({
+          threadId,
+        })?.sequence ?? -1;
       const candidates = entry.rows.filter(
         (row) => row.sequence > interruptionSequence,
       );

@@ -1040,6 +1040,7 @@ function updateJson(args: ThreadUpdateArgs): UpdateThreadRequest {
     parentThreadId: args.parentThreadId,
     model: args.model,
     reasoningLevel: args.reasoningLevel,
+    permissionMode: args.permissionMode,
     sessionOptions: args.sessionOptions,
     visibility: args.visibility,
     parentNotifications: args.parentNotifications,

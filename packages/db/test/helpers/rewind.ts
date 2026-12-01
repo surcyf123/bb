@@ -294,10 +294,20 @@ function restoreThreadsBeforeUsers(db: DbConnection): void {
 
 const USERS_MIGRATION_WHEN = 1796793724467;
 
+function dropThreadPermissionModeOverrideColumn(db: DbConnection): void {
+  const columns = db.$client
+    .prepare<[], { name: string }>("PRAGMA table_info(threads)")
+    .all();
+  if (columns.some((existing) => existing.name === "permission_mode_override")) {
+    db.$client.exec("ALTER TABLE threads DROP COLUMN permission_mode_override");
+  }
+}
+
 export function dropUsersSchema(db: DbConnection): void {
   db.$client
     .prepare("DELETE FROM __drizzle_migrations WHERE created_at >= ?")
     .run(USERS_MIGRATION_WHEN);
+  dropThreadPermissionModeOverrideColumn(db);
   restoreThreadsBeforeUsers(db);
   rebuildWithoutUserColumn(db, "access_credentials", "user_id");
   rebuildWithoutUserColumn(db, "queued_thread_messages", "sender_user_id");

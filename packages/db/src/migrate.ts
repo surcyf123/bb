@@ -1199,6 +1199,55 @@ function applyMigrationsBehindLocalLedgerRows(
   }
 }
 
+/**
+ * Earlier fork releases added threads.permission_mode_override before upstream
+ * 0180 rebuilt the threads table, which drops columns it does not list. Keep
+ * the saved modes aside until this release's migration adds the column again.
+ */
+function stageThreadPermissionModeOverrides(
+  db: DbConnection,
+  migrationsFolder: string,
+): void {
+  if (
+    !tableExists(db, "__drizzle_migrations") ||
+    !tableExists(db, "threads") ||
+    !columnExists(db, "threads", "permission_mode_override")
+  ) {
+    return;
+  }
+  const migration = requireExpectedAppliedMigration(
+    readExpectedAppliedMigrations(migrationsFolder),
+    "0182_thread_permission_mode_override",
+  );
+  if (readAppliedMigrationCreatedAts(db).has(migration.createdAt)) {
+    return;
+  }
+  db.$client.exec(`
+    CREATE TABLE IF NOT EXISTS ${STAGED_THREAD_PERMISSION_MODES_TABLE} (
+      thread_id text PRIMARY KEY NOT NULL,
+      permission_mode text NOT NULL
+    );
+    INSERT OR REPLACE INTO ${STAGED_THREAD_PERMISSION_MODES_TABLE}
+      SELECT id, permission_mode_override FROM threads
+      WHERE permission_mode_override IS NOT NULL;
+    ALTER TABLE threads DROP COLUMN permission_mode_override;
+  `);
+}
+
+function restoreStagedThreadPermissionModeOverrides(db: DbConnection): void {
+  if (!tableExists(db, STAGED_THREAD_PERMISSION_MODES_TABLE)) return;
+  if (!columnExists(db, "threads", "permission_mode_override")) return;
+  db.$client.transaction(() => {
+    db.$client.exec(`
+      UPDATE threads SET permission_mode_override = (
+        SELECT permission_mode FROM ${STAGED_THREAD_PERMISSION_MODES_TABLE}
+        WHERE thread_id = threads.id
+      ) WHERE id IN (SELECT thread_id FROM ${STAGED_THREAD_PERMISSION_MODES_TABLE});
+      DROP TABLE ${STAGED_THREAD_PERMISSION_MODES_TABLE};
+    `);
+  })();
+}
+
 function stageQueuedMessageGroups(
   db: DbConnection,
   migrationsFolder: string,
@@ -1230,6 +1279,7 @@ function stageQueuedMessageGroups(
 const STAGED_CONNECT_MACHINE_ID_COLUMN = "_bb_connect_machine_id_pending";
 const STAGED_THREAD_STORAGE_DELETED_AT_COLUMN =
   "_bb_thread_storage_deleted_at_pending";
+const STAGED_THREAD_PERMISSION_MODES_TABLE = "bb_staged_thread_permission_modes";
 
 function stageExistingConnectMachineIdColumn(
   db: DbConnection,
@@ -1486,9 +1536,11 @@ export function migrate(db: DbConnection, options: MigrateOptions = {}): void {
     );
     const stagedThreadStorageDeletedAt =
       stageExistingThreadStorageDeletedAtColumn(db, migrationsFolder);
+    stageThreadPermissionModeOverrides(db, migrationsFolder);
     try {
       applyMigrationsBehindLocalLedgerRows(db, migrationsFolder);
       drizzleMigrate(db, { migrationsFolder });
+      restoreStagedThreadPermissionModeOverrides(db);
     } finally {
       if (stagedConnectMachineId) restoreStagedConnectMachineIdColumn(db);
       if (stagedThreadStorageDeletedAt)

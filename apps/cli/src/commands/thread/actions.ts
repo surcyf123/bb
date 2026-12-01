@@ -53,6 +53,7 @@ interface ThreadUpdateCommandOptions {
   clearSection?: boolean;
   model?: string;
   reasoningLevel?: string;
+  permissionMode?: string;
   visibility?: string;
   parentNotifications?: string;
 }
@@ -157,6 +158,7 @@ interface ThreadUpdateBody {
   parentThreadId?: string | null;
   model?: string;
   reasoningLevel?: ReasoningLevel;
+  permissionMode?: PermissionMode;
   visibility?: ThreadVisibility;
   parentNotifications?: ThreadParentNotifications;
 }
@@ -183,6 +185,10 @@ export function registerActionsCommands(
       "--reasoning-level <level>",
       "Set the sticky reasoning level applied on the thread's next turn: low, medium, high, xhigh, max (provider-dependent)",
     )
+    .option(
+      "--permission-mode <mode>",
+      "Set the sticky permission mode applied on the thread's next turn: accept-edits, auto, or full",
+    )
     .option("--visibility <visibility>", "Thread visibility: visible or hidden")
     .option("--parent-notifications <value>", PARENT_NOTIFICATIONS_HELP)
     .action(
@@ -197,6 +203,7 @@ export function registerActionsCommands(
             throw new Error("Cannot combine --section with --clear-section.");
           }
           const reasoningLevel = parseReasoningLevel(opts.reasoningLevel);
+          const permissionMode = parsePermissionMode(opts.permissionMode);
           const visibility =
             opts.visibility === undefined
               ? undefined
@@ -212,11 +219,12 @@ export function registerActionsCommands(
             !opts.title &&
             !opts.model &&
             !reasoningLevel &&
+            !permissionMode &&
             !visibility &&
             !parentNotifications
           ) {
             throw new Error(
-              "No changes requested. Provide --title, --parent-thread, --clear-parent-thread, --section, --clear-section, --model, --reasoning-level, --visibility, or --parent-notifications.",
+              "No changes requested. Provide --title, --parent-thread, --clear-parent-thread, --section, --clear-section, --model, --reasoning-level, --permission-mode, --visibility, or --parent-notifications.",
             );
           }
 
@@ -247,6 +255,9 @@ export function registerActionsCommands(
           }
           if (reasoningLevel) {
             body.reasoningLevel = reasoningLevel;
+          }
+          if (permissionMode) {
+            body.permissionMode = permissionMode;
           }
           if (visibility) {
             body.visibility = visibility;
@@ -279,6 +290,9 @@ export function registerActionsCommands(
           }
           if (reasoningLevel) {
             console.log(`Reasoning level: ${reasoningLevel}`);
+          }
+          if (permissionMode) {
+            console.log(`Permission mode: ${permissionMode}`);
           }
           if (visibility) {
             console.log(`Visibility: ${visibility}`);

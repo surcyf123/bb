@@ -123,6 +123,7 @@ import {
 import {
   useRestoreThreadEnvironment,
   useUnarchiveThread,
+  useUpdateThread,
 } from "@/hooks/mutations/thread-state-mutations";
 import { orderPendingInteractions } from "@/hooks/queries/thread-queries";
 import { useThreadQueuedMessages } from "@/hooks/queries/thread-panel-queries";
@@ -824,6 +825,27 @@ export function ThreadDetailPromptArea({
   const setPermissionMode = isPermissionSnapshot
     ? ignorePermissionModeChange
     : setSelectedPermissionMode;
+  const { mutate: saveThreadPermissionMode } = useUpdateThread({
+    errorMessage: "Failed to save the permission mode.",
+  });
+  const isThreadArchived = thread.archivedAt !== null;
+  const pickPermissionMode = useCallback(
+    (mode: PermissionMode) => {
+      setPermissionMode(mode);
+      if (isPermissionSnapshot || isHandoffSelection || isThreadArchived) {
+        return;
+      }
+      saveThreadPermissionMode({ id: thread.id, permissionMode: mode });
+    },
+    [
+      isHandoffSelection,
+      isPermissionSnapshot,
+      isThreadArchived,
+      saveThreadPermissionMode,
+      setPermissionMode,
+      thread.id,
+    ],
+  );
   const fallbackIdentity = modelFallback
     ? `${thread.id}:${modelFallback.sourceSeq}`
     : null;
@@ -1852,7 +1874,7 @@ export function ThreadDetailPromptArea({
     () => ({
       value: hasConcreteDefaultExecutionOptions ? permissionMode : undefined,
       options: hasConcreteDefaultExecutionOptions ? permissionModeOptions : [],
-      onChange: setPermissionMode,
+      onChange: pickPermissionMode,
       supported:
         hasConcreteDefaultExecutionOptions && supportsPermissionModeSelection,
     }),
@@ -1860,7 +1882,7 @@ export function ThreadDetailPromptArea({
       hasConcreteDefaultExecutionOptions,
       permissionMode,
       permissionModeOptions,
-      setPermissionMode,
+      pickPermissionMode,
       supportsPermissionModeSelection,
     ],
   );

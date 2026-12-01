@@ -69,6 +69,7 @@ interface ResolveThreadPermissionModeArgs {
   defaults: ThreadExecutionDefaults;
   hostId: string | null;
   lastExecution: RecordedThreadExecutionOptions | null;
+  override: PermissionMode | null;
   requested?: PermissionMode;
   thread: Thread;
 }
@@ -113,6 +114,7 @@ function resolveThreadPermissionMode(
     hostId: args.hostId,
     permissionMode:
       args.requested ??
+      args.override ??
       (args.lastExecution !== null
         ? normalizeRecordedPermissionMode(args.lastExecution.permissionMode)
         : args.defaults.permissionMode),
@@ -135,6 +137,7 @@ export function resolveExistingThreadPermissionMode(
     defaults: loadThreadExecutionDefaults(deps, thread),
     hostId: resolveEnvironmentHostId(deps, thread.environmentId),
     lastExecution: getStoredThreadExecutionOptions(deps, thread),
+    override: thread.permissionModeOverride,
     thread,
   });
 }
@@ -332,6 +335,7 @@ export async function resolveExistingThreadExecutionPlan(
         ? resolveEnvironmentHostId(deps, thread.environmentId)
         : args.hostId,
     lastExecution,
+    override: thread.permissionModeOverride,
     ...(args.input.permissionMode !== undefined
       ? { requested: args.input.permissionMode.value }
       : {}),

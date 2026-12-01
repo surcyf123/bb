@@ -10,7 +10,11 @@ const OPUS = availableModelFixture({
 });
 const HAIKU = availableModelFixture({ model: "claude-haiku-4-5" });
 const CATALOG = [OPUS, HAIKU];
-const EMPTY = { modelOverride: null, reasoningLevelOverride: null };
+const EMPTY = {
+  modelOverride: null,
+  reasoningLevelOverride: null,
+  permissionModeOverride: null,
+};
 
 const registry = await createTestProviderRegistry();
 
@@ -27,6 +31,7 @@ describe("resolveThreadExecutionOverrideUpdate", () => {
     ).toEqual({
       modelOverride: "claude-opus-4-8",
       reasoningLevelOverride: "high",
+      permissionModeOverride: null,
     });
   });
 
@@ -50,6 +55,7 @@ describe("resolveThreadExecutionOverrideUpdate", () => {
         existing: {
           modelOverride: "claude-opus-4-8",
           reasoningLevelOverride: "max",
+          permissionModeOverride: null,
         },
         patch: { model: "claude-haiku-4-5" },
         models: CATALOG,
@@ -59,6 +65,7 @@ describe("resolveThreadExecutionOverrideUpdate", () => {
     ).toEqual({
       modelOverride: "claude-haiku-4-5",
       reasoningLevelOverride: "low",
+      permissionModeOverride: null,
     });
   });
 
@@ -68,6 +75,7 @@ describe("resolveThreadExecutionOverrideUpdate", () => {
         existing: {
           modelOverride: "claude-haiku-4-5",
           reasoningLevelOverride: "high",
+          permissionModeOverride: null,
         },
         patch: { model: "claude-opus-4-8" },
         models: CATALOG,
@@ -77,6 +85,7 @@ describe("resolveThreadExecutionOverrideUpdate", () => {
     ).toEqual({
       modelOverride: "claude-opus-4-8",
       reasoningLevelOverride: "high",
+      permissionModeOverride: null,
     });
   });
 
@@ -99,7 +108,11 @@ describe("resolveThreadExecutionOverrideUpdate", () => {
         providerId: "claude-code",
         fallbackModel: "claude-opus-4-8",
       }),
-    ).toEqual({ modelOverride: null, reasoningLevelOverride: "xhigh" });
+    ).toEqual({
+      modelOverride: null,
+      reasoningLevelOverride: "xhigh",
+      permissionModeOverride: null,
+    });
   });
 
   it("leaves an unspecified field unchanged", () => {
@@ -108,6 +121,7 @@ describe("resolveThreadExecutionOverrideUpdate", () => {
         existing: {
           modelOverride: "claude-opus-4-8",
           reasoningLevelOverride: "high",
+          permissionModeOverride: null,
         },
         patch: { reasoningLevel: "max" },
         models: CATALOG,
@@ -117,6 +131,7 @@ describe("resolveThreadExecutionOverrideUpdate", () => {
     ).toEqual({
       modelOverride: "claude-opus-4-8",
       reasoningLevelOverride: "max",
+      permissionModeOverride: null,
     });
   });
 
@@ -132,6 +147,7 @@ describe("resolveThreadExecutionOverrideUpdate", () => {
         existing: {
           modelOverride: "claude-opus-4-8",
           reasoningLevelOverride: "medium",
+          permissionModeOverride: null,
         },
         patch: {},
         models: [narrowedOpus, HAIKU],
@@ -141,6 +157,7 @@ describe("resolveThreadExecutionOverrideUpdate", () => {
     ).toEqual({
       modelOverride: "claude-opus-4-8",
       reasoningLevelOverride: "high",
+      permissionModeOverride: null,
     });
   });
 });

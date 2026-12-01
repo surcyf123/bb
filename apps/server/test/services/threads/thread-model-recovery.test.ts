@@ -1,6 +1,6 @@
 import { getThreadExecutionOverride, setThreadExecutionOverride } from "@bb/db";
 import { describe, expect, it } from "vitest";
-import { recoverThreadModelOverride } from "../../../src/services/threads/thread-execution-override.js";
+import { recoverThreadExecutionOverride } from "../../../src/services/threads/thread-execution-override.js";
 import { buildExecutionOptions } from "../../../src/services/threads/thread-commands.js";
 import { availableModelFixture } from "../../helpers/available-models.js";
 import { registerProviderHostRpcResponder } from "../../helpers/host-rpc.js";
@@ -56,9 +56,11 @@ describe("stale model recovery", () => {
         },
       });
 
-      await recoverThreadModelOverride(harness.deps, {
+      await recoverThreadExecutionOverride(harness.deps, {
         model: "claude-opus-4-8[1m]",
         modelSource: "explicit",
+        permissionMode: undefined,
+        permissionModeSource: undefined,
         reasoningLevel: "high",
         reasoningLevelSource: "explicit",
         thread,
@@ -67,6 +69,7 @@ describe("stale model recovery", () => {
       expect(getThreadExecutionOverride(harness.db, thread.id)).toEqual({
         modelOverride: "claude-opus-4-8[1m]",
         reasoningLevelOverride: "high",
+        permissionModeOverride: null,
       });
       await expect(
         buildExecutionOptions(harness.deps, {}, { threadId: thread.id }),
@@ -115,13 +118,15 @@ describe("stale model recovery", () => {
       const recovery = {
         model: "claude-opus-4-8[1m]",
         modelSource: "explicit" as const,
+        permissionMode: undefined,
+        permissionModeSource: undefined,
         reasoningLevel: undefined,
         reasoningLevelSource: undefined,
         thread,
       };
 
       await expect(
-        recoverThreadModelOverride(harness.deps, recovery),
+        recoverThreadExecutionOverride(harness.deps, recovery),
       ).rejects.toMatchObject({
         status: 503,
         body: { code: "model_catalog_unavailable" },
@@ -139,7 +144,7 @@ describe("stale model recovery", () => {
       });
 
       await expect(
-        recoverThreadModelOverride(harness.deps, recovery),
+        recoverThreadExecutionOverride(harness.deps, recovery),
       ).rejects.toMatchObject({
         status: 400,
         body: { code: "invalid_request" },
@@ -147,6 +152,7 @@ describe("stale model recovery", () => {
       expect(getThreadExecutionOverride(harness.db, thread.id)).toEqual({
         modelOverride: "claude-mythos-5",
         reasoningLevelOverride: null,
+        permissionModeOverride: null,
       });
     });
   });

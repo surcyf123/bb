@@ -7,11 +7,16 @@ import {
   reconcileReasoningLevel,
   type AvailableModel,
   type CallerExecutionInputSource,
+  type PermissionMode,
   type ReasoningLevel,
   type Thread,
 } from "@bb/domain";
 import { ApiError } from "../../errors.js";
-import type { LoggedWorkSessionDeps } from "../../types.js";
+import type { AppDeps, LoggedWorkSessionDeps } from "../../types.js";
+import {
+  clampPermissionModeToHost,
+  resolveEnvironmentHostId,
+} from "../hosts/permission-ceiling.js";
 import type { ProviderRegistryService } from "../providers/provider-registry.js";
 import { resolveSystemExecutionOptionsForValidation } from "../system/execution-options.js";
 import { resolveThreadFallbackModel } from "./thread-execution-plan.js";
@@ -35,9 +40,16 @@ interface ApplyThreadExecutionOverrideArgs {
   patch: ThreadExecutionOverridePatch;
 }
 
-interface RecoverThreadModelOverrideArgs {
+interface ApplyThreadPermissionModeOverrideArgs {
+  thread: Thread;
+  permissionMode: PermissionMode | null;
+}
+
+interface RecoverThreadExecutionOverrideArgs {
   model: string | undefined;
   modelSource: CallerExecutionInputSource | undefined;
+  permissionMode: PermissionMode | undefined;
+  permissionModeSource: CallerExecutionInputSource | undefined;
   reasoningLevel: ReasoningLevel | undefined;
   reasoningLevelSource: CallerExecutionInputSource | undefined;
   thread: Thread;
@@ -112,7 +124,11 @@ export function resolveThreadExecutionOverrideUpdate(
     );
   }
 
-  return { modelOverride: nextModel, reasoningLevelOverride: nextReasoning };
+  return {
+    modelOverride: nextModel,
+    reasoningLevelOverride: nextReasoning,
+    permissionModeOverride: existing.permissionModeOverride,
+  };
 }
 
 export async function applyThreadExecutionOverride(
@@ -129,6 +145,7 @@ export async function applyThreadExecutionOverride(
   const existing = getThreadExecutionOverride(deps.db, thread.id) ?? {
     modelOverride: null,
     reasoningLevelOverride: null,
+    permissionModeOverride: null,
   };
 
   const next = resolveThreadExecutionOverrideUpdate(deps.providerRegistry, {
@@ -146,11 +163,57 @@ export async function applyThreadExecutionOverride(
   });
 }
 
-export async function recoverThreadModelOverride(
+export function applyThreadPermissionModeOverride(
+  deps: Pick<AppDeps, "db" | "providerRegistry">,
+  args: ApplyThreadPermissionModeOverrideArgs,
+): void {
+  const { thread, permissionMode } = args;
+  if (permissionMode !== null) {
+    const supported = deps.providerRegistry.getSupportedPermissionModes(
+      thread.providerId,
+    );
+    if (supported && !supported.includes(permissionMode)) {
+      throw new ApiError(
+        400,
+        "invalid_request",
+        `Provider ${thread.providerId} only supports ${supported.join(", ")} permission mode.`,
+      );
+    }
+    const allowed = clampPermissionModeToHost(deps, {
+      hostId: resolveEnvironmentHostId(deps, thread.environmentId),
+      permissionMode,
+      providerId: thread.providerId,
+    });
+    if (allowed !== permissionMode) {
+      throw new ApiError(
+        400,
+        "invalid_request",
+        `This machine limits permission mode to ${allowed}.`,
+      );
+    }
+  }
+  setThreadExecutionOverride(deps.db, {
+    threadId: thread.id,
+    permissionModeOverride: permissionMode,
+  });
+}
+
+export async function recoverThreadExecutionOverride(
   deps: LoggedWorkSessionDeps,
-  args: RecoverThreadModelOverrideArgs,
+  args: RecoverThreadExecutionOverrideArgs,
 ): Promise<void> {
   const existing = getThreadExecutionOverride(deps.db, args.thread.id);
+  if (
+    args.permissionMode !== undefined &&
+    args.permissionModeSource === "explicit" &&
+    existing?.permissionModeOverride != null &&
+    existing.permissionModeOverride !== args.permissionMode
+  ) {
+    setThreadExecutionOverride(deps.db, {
+      threadId: args.thread.id,
+      permissionModeOverride: args.permissionMode,
+    });
+  }
   const patch: ThreadExecutionOverridePatch = {};
   if (
     args.model !== undefined &&
