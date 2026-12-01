@@ -154,6 +154,15 @@ export function dropPluginFailureLabelColumns(db: DbConnection): void {
   }
 }
 
+export function dropThreadPermissionModeOverrideColumn(db: DbConnection): void {
+  const columns = db.$client
+    .prepare<[], { name: string }>("PRAGMA table_info(threads)")
+    .all();
+  if (columns.some((existing) => existing.name === "permission_mode_override")) {
+    db.$client.exec("ALTER TABLE threads DROP COLUMN permission_mode_override");
+  }
+}
+
 export function restoreDiffViewedFilesTable(db: DbConnection): void {
   db.$client.exec(`
     CREATE TABLE IF NOT EXISTS diff_viewed_files (

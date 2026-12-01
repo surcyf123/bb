@@ -34,7 +34,7 @@ import {
   getActiveTurnId,
   type TurnRequestRetryMarker,
 } from "./thread-events.js";
-import { recoverThreadModelOverride } from "./thread-execution-override.js";
+import { recoverThreadExecutionOverride } from "./thread-execution-override.js";
 import {
   ensureThreadCanStartRequest,
   prepareReadyThreadTurnCommand,
@@ -639,12 +639,17 @@ async function sendThreadMessageWithoutContextClear(
   // not a fresh model choice, so it must not rewrite the thread's sticky
   // override the way an explicit user send's model does.
   if (initiator === "user") {
-    await recoverThreadModelOverride(deps, {
+    await recoverThreadExecutionOverride(deps, {
       model: payload.model,
       modelSource:
         payload.executionInputSources === undefined
           ? "explicit"
           : payload.executionInputSources.model,
+      permissionMode: payload.permissionMode,
+      permissionModeSource:
+        payload.executionInputSources === undefined
+          ? "explicit"
+          : payload.executionInputSources.permissionMode,
       reasoningLevel: payload.reasoningLevel,
       reasoningLevelSource:
         payload.executionInputSources === undefined

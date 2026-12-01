@@ -1106,6 +1106,19 @@ describe("ThreadDetailPromptArea", () => {
     });
   });
 
+  it("saves a bottom composer permission pick onto the thread", () => {
+    renderPromptArea();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Choose permission full" }),
+    );
+
+    expect(mocks.setPermissionMode).toHaveBeenCalledWith("full");
+    expect(mocks.updateThreadMutate).toHaveBeenCalledWith({
+      id: "thr_1",
+      permissionMode: "full",
+    });
+  });
+
   it("exposes the inline queued draft to plugins without dropping attachments", async () => {
     mocks.queuedMessages = [
       makeQueuedMessage({

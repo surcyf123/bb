@@ -20,6 +20,7 @@ import {
 } from "drizzle-orm";
 import type {
   JsonObject,
+  PermissionMode,
   ReasoningLevel,
   ThreadChangeKind,
   ThreadOriginKind,
@@ -1928,6 +1929,7 @@ export function updateThread(
 export interface ThreadExecutionOverride {
   modelOverride: string | null;
   reasoningLevelOverride: ReasoningLevel | null;
+  permissionModeOverride: PermissionMode | null;
 }
 
 export function getThreadExecutionOverride(
@@ -1938,6 +1940,7 @@ export function getThreadExecutionOverride(
     .select({
       modelOverride: threads.modelOverride,
       reasoningLevelOverride: threads.reasoningLevelOverride,
+      permissionModeOverride: threads.permissionModeOverride,
     })
     .from(threads)
     .where(eq(threads.id, id))
@@ -1949,6 +1952,7 @@ export interface SetThreadExecutionOverrideInput {
   threadId: string;
   modelOverride?: string | null;
   reasoningLevelOverride?: ReasoningLevel | null;
+  permissionModeOverride?: PermissionMode | null;
 }
 
 export function setThreadExecutionOverride(
@@ -1961,6 +1965,9 @@ export function setThreadExecutionOverride(
   }
   if ("reasoningLevelOverride" in input) {
     set.reasoningLevelOverride = input.reasoningLevelOverride;
+  }
+  if ("permissionModeOverride" in input) {
+    set.permissionModeOverride = input.permissionModeOverride;
   }
   const updated = db
     .update(threads)

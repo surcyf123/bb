@@ -62,6 +62,7 @@ Ownership:
     --clear-section                        Remove section assignment
     --model <model>                        Set the sticky model for the next and later turns
     --reasoning-level <level>              Set the sticky reasoning level (provider-dependent)
+    --permission-mode <mode>               Set the sticky permission mode: accept-edits, auto, or full
     --visibility <visibility>              Set visible or hidden
     --parent-notifications <value>         Set auto, stuck, or off (applies to later outcomes)
 
@@ -72,6 +73,11 @@ Ownership:
   Model and reasoning updates stay within the thread's current provider. BB
   validates them against that provider's current model catalog, applies them on
   the next turn, and keeps using them on later turns until changed.
+
+  A sticky permission mode works the same way: it is checked against the
+  provider and the machine's permission limit, applies from the next turn, and
+  is what later messages use unless one sets --permission-mode itself. The
+  permission picker under a thread's composer saves this setting too.
 
   bb thread regenerate-title [id]          Replace the title with a generated one
     --self                                 Target current thread

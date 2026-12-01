@@ -11,6 +11,7 @@ import {
   dropThreadParentNotificationsColumn,
   dropQueuedMessageDeliveryColumns,
   dropPluginFailureLabelColumns,
+  dropThreadPermissionModeOverrideColumn,
   dropThreadRunStateTables,
   dropThreadStatusChangedAtColumn,
   rewindQueuedMessageStateMigration,
@@ -65,6 +66,7 @@ function rewoundDatabase(): { db: DbConnection; threadId: string } {
   dropThreadStatusChangedAtColumn(db);
   dropThreadRunStateTables(db);
   dropPluginFailureLabelColumns(db);
+  dropThreadPermissionModeOverrideColumn(db);
   return { db, threadId: thread.id };
 }
 

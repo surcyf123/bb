@@ -228,6 +228,7 @@ function createThreadListEntry(
     ...args.thread,
     modelOverride: null,
     reasoningLevelOverride: null,
+    permissionModeOverride: null,
     storageDeletedAt: null,
     statusChangedAt: args.thread.updatedAt,
     environmentBranchName: null,

@@ -306,6 +306,7 @@ describe("threads", () => {
     expect(getThreadExecutionOverride(db, thread.id)).toEqual({
       modelOverride: null,
       reasoningLevelOverride: null,
+      permissionModeOverride: null,
     });
 
     setThreadExecutionOverride(db, {
@@ -316,15 +317,18 @@ describe("threads", () => {
     expect(getThreadExecutionOverride(db, thread.id)).toEqual({
       modelOverride: "claude-opus-4-8",
       reasoningLevelOverride: "high",
+      permissionModeOverride: null,
     });
 
     setThreadExecutionOverride(db, {
       threadId: thread.id,
       reasoningLevelOverride: "max",
+      permissionModeOverride: "full",
     });
     expect(getThreadExecutionOverride(db, thread.id)).toEqual({
       modelOverride: "claude-opus-4-8",
       reasoningLevelOverride: "max",
+      permissionModeOverride: "full",
     });
 
     setThreadExecutionOverride(db, {
@@ -335,6 +339,17 @@ describe("threads", () => {
     expect(getThreadExecutionOverride(db, thread.id)).toEqual({
       modelOverride: null,
       reasoningLevelOverride: null,
+      permissionModeOverride: "full",
+    });
+
+    setThreadExecutionOverride(db, {
+      threadId: thread.id,
+      permissionModeOverride: null,
+    });
+    expect(getThreadExecutionOverride(db, thread.id)).toEqual({
+      modelOverride: null,
+      reasoningLevelOverride: null,
+      permissionModeOverride: null,
     });
   });
 
