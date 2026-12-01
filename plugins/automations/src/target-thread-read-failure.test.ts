@@ -237,6 +237,9 @@ describe("target threads whose last turn failed", () => {
         },
       ],
     });
+    expect(host.harness.sdk.callsTo("threads.send")[0]?.[0]).not.toHaveProperty(
+      "permissionMode",
+    );
     expect(
       service.runs({
         projectId: PROJECT_ID,
