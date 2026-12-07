@@ -4955,6 +4955,95 @@ describe("bridge", () => {
     }
   });
 
+  it("switches back to the thread's model on the turn after Claude falls back", async () => {
+    const bridge = createBridgeJsonRpcTestHarness(handleLine);
+    const queries: ControlledClaudeQuery[] = [];
+    queryMock.mockImplementation(() => {
+      const query = createControlledClaudeQuery();
+      queries.push(query);
+      return query;
+    });
+    const turnOptions = {
+      permissionMode: "accept-edits",
+      permissionScope: "workspace",
+      approvalReviewer: "user",
+      permissionEscalation: "ask",
+      model: "claude-fable-5-2",
+      reasoningLevel: "xhigh",
+      providerOptions: {
+        workflowsEnabled: false,
+        memoryEnabled: true,
+        providerSubagentsEnabled: true,
+      },
+    };
+
+    try {
+      const threadId = "thread-model-fallback";
+      bridge.sendRequest(1, "thread/start", {
+        threadId,
+        cwd: "/tmp/worktree",
+        instructionMode: "append",
+        options: { ...turnOptions, instructions: "test" },
+      });
+      await bridge.waitForResponse(1);
+      const query = queries[0];
+      const call = getLatestQueryCall();
+      if (!query) {
+        throw new Error("Expected live Claude query");
+      }
+
+      bridge.sendRequest(2, "turn/start", {
+        threadId,
+        providerThreadId: threadId,
+        input: [{ type: "text", text: "First turn" }],
+        clientRequestId: "creq_abcdefghjk",
+        options: turnOptions,
+      });
+      await readNextPrompt(call);
+      await bridge.waitForResponse(2);
+      expect(query.setModel).not.toHaveBeenCalled();
+
+      query.emit({
+        type: "system",
+        subtype: "model_fallback",
+        original_model: "claude-fable-5-2",
+        fallback_model: "claude-opus-4-8",
+        content: "Switched from claude-fable-5-2 to claude-opus-4-8.",
+        uuid: "00000000-0000-4000-8000-000000000001",
+        session_id: "session-1",
+      } as unknown as SDKMessage);
+      query.emit(createSuccessfulResultMessage(threadId));
+      await bridge.flushWork();
+
+      bridge.sendRequest(3, "turn/start", {
+        threadId,
+        providerThreadId: threadId,
+        input: [{ type: "text", text: "Second turn" }],
+        clientRequestId: "creq_bcdefghjkm",
+        options: turnOptions,
+      });
+      await readNextPrompt(call);
+      await bridge.waitForResponse(3);
+
+      expect(queries).toHaveLength(1);
+      expect(query.setModel).toHaveBeenCalledTimes(1);
+      expect(query.setModel).toHaveBeenCalledWith("claude-fable-5-2");
+
+      bridge.sendRequest(4, "thread/stop", {
+        threadId,
+        providerThreadId: threadId,
+        intent: "interrupt",
+        activeTurnId: null,
+      });
+      await bridge.flushWork();
+      query.finish();
+      await bridge.waitForResponse(4);
+    } finally {
+      queries.forEach((query) => query.finish());
+      bridge.restore();
+    }
+  });
+
   it.each([false, true])(
     "updates subagent tools across turns while preserving the conversation (initially enabled: %s)",
     async (initiallyEnabled) => {
