@@ -133,6 +133,7 @@ import {
   type ToolCallForwarder,
 } from "./tool-proxy-mcp.js";
 import { buildContributedMcpServers } from "./contributed-mcp-servers.js";
+import { claudeModelFallbackSystemMessageSchema } from "../schemas.js";
 import { BB_BRIDGE_MCP_SERVER_NAME } from "../tool-classification.js";
 import {
   type ClaudeInteractiveResponse,
@@ -1736,6 +1737,18 @@ function announceClaudeMcpSignIns(
   }
 }
 
+function trackSdkModelFallback(
+  threadSession: ThreadSession,
+  message: SDKMessage,
+): void {
+  const fallback = claudeModelFallbackSystemMessageSchema.safeParse(message);
+  if (!fallback.success) return;
+  threadSession.attachment.liveSettings = {
+    ...threadSession.attachment.liveSettings,
+    model: fallback.data.fallback_model,
+  };
+}
+
 function createOnSdkMessage(
   args: CreateSdkCallbackArgs,
 ): (message: SDKMessage) => void {
@@ -1775,6 +1788,7 @@ function createOnSdkMessage(
       };
     }
     trackSdkAssistantPermissionEscalation(threadSession, message);
+    trackSdkModelFallback(threadSession, message);
     emitForSession(threadSession, args.threadIdRef.current, "sdk/message", {
       threadId: args.threadIdRef.current,
       message,
