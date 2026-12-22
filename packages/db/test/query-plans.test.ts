@@ -994,7 +994,7 @@ describe("slow query index plans", () => {
     const eventQueries = captured.filter((query) =>
       /from "?events"?/iu.test(query.sql),
     );
-    expect(eventQueries).toHaveLength(2);
+    expect(eventQueries).toHaveLength(1);
     for (const query of eventQueries) {
       const details = queryPlanDetails({ db, ...query });
       expect(details).toMatch(

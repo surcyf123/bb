@@ -5859,67 +5859,49 @@ export function listOpenBackgroundTaskItemRowsForHost(
   db: DbQueryConnection,
   args: ListOpenBackgroundTaskItemRowsForHostArgs,
 ): OpenBackgroundTaskItemRow[] {
-  const startedType = "item/started" satisfies ThreadEventType;
-  const progressType = "item/backgroundTask/progress" satisfies ThreadEventType;
-  const completedType =
-    "item/backgroundTask/completed" satisfies ThreadEventType;
-  const settled = alias(events, "settled_background_task");
-
-  const rows = queryInSqliteVariableBatches({
+  // One index range per thread. Probing the latest and completed rows for every
+  // progress event took 43 s on a cold 20 GB database and blocked the server.
+  return queryInSqliteVariableBatches({
     dedupeKey: (threadId) => threadId,
-    fixedVariableCount: 5,
+    fixedVariableCount: 0,
     values: listRuntimeHostThreadIds(db, args),
     variableCountPerValue: 1,
     queryBatch: (threadIds) =>
-      db
-        .select({
-          data: sql<string>`${events.data}`,
-          environmentId: sql<string | null>`${threads.environmentId}`,
-          itemId: sql<string | null>`${events.itemId}`,
-          providerThreadId: sql<string | null>`${events.providerThreadId}`,
-          threadId: sql<string>`${events.threadId}`,
-          type: sql<ThreadEventType>`${events.type}`,
-        })
-        .from(
-          sql`${events} INDEXED BY events_background_task_thread_type_item_sequence_idx`,
+      db.all<OpenBackgroundTaskItemRow>(sql`
+        WITH latest_background_task AS MATERIALIZED (
+          SELECT event.thread_id, event.item_id,
+            MAX(CASE
+              WHEN event.type IN ('item/started', 'item/backgroundTask/progress')
+              THEN event.sequence
+            END) AS sequence,
+            MAX(event.type = 'item/backgroundTask/completed') AS is_completed
+          FROM ${threads} scoped
+          CROSS JOIN ${events} event INDEXED BY events_background_task_thread_type_item_sequence_idx
+          WHERE scoped.id IN (${sql.join(
+            threadIds.map((threadId) => sql`${threadId}`),
+            sql`, `,
+          )})
+            AND event.thread_id = scoped.id
+            AND event.item_kind = 'backgroundTask'
+            AND event.type IN ('item/started', 'item/backgroundTask/progress', 'item/backgroundTask/completed')
+            AND event.item_id IS NOT NULL
+          GROUP BY event.thread_id, event.item_id
         )
-        .innerJoin(threads, eq(events.threadId, threads.id))
-        .where(
-          and(
-            inArray(events.threadId, threadIds),
-            sql`${events.itemKind} = 'backgroundTask'`,
-            inArray(events.type, [startedType, progressType]),
-            isNotNull(events.itemId),
-            notExists(
-              db
-                .select({ one: sql`1` })
-                .from(settled)
-                .where(
-                  and(
-                    eq(settled.threadId, events.threadId),
-                    sql`${settled.itemKind} = 'backgroundTask'`,
-                    eq(settled.itemId, events.itemId),
-                    eq(settled.type, completedType),
-                  ),
-                ),
-            ),
-            sql`${events.sequence} = (
-              SELECT MAX(latest.sequence)
-              FROM events latest
-              WHERE latest.thread_id = ${events.threadId}
-                AND latest.item_kind = 'backgroundTask'
-                AND latest.item_id = ${events.itemId}
-                AND latest.type IN (${startedType}, ${progressType})
-            )`,
-          ),
-        )
-        .orderBy(events.threadId, events.sequence)
-        .all(),
+        SELECT event.data,
+          thread.environment_id AS environmentId,
+          event.item_id AS itemId,
+          event.provider_thread_id AS providerThreadId,
+          event.thread_id AS threadId,
+          event.type AS type
+        FROM latest_background_task latest
+        JOIN ${events} event INDEXED BY events_thread_sequence_idx
+          ON event.thread_id = latest.thread_id
+            AND event.sequence = latest.sequence
+        JOIN ${threads} thread ON thread.id = latest.thread_id
+        WHERE latest.is_completed = 0 AND latest.sequence IS NOT NULL
+        ORDER BY event.thread_id, event.sequence
+      `),
   });
-
-  return rows.flatMap((row) =>
-    row.itemId === null ? [] : [{ ...row, itemId: row.itemId }],
-  );
 }
 
 export function listOwnerStoppedBackgroundTaskRowsForHost(
