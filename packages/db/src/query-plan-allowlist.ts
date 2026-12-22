@@ -19,6 +19,10 @@ function boundedCorrelatedEvents(
 }
 
 export const QUERY_PLAN_ALLOWLIST: readonly QueryPlanAllowlistEntry[] = [
+  boundedCorrelatedEvents(
+    `${EVENTS}#listOpenTurnInputAcceptedRowsByThreadIds`,
+    "One covering-index MAX seek per requested thread; the outer rows are the requested thread ids",
+  ),
   acceptedEventsIndex(
     `${EVENTS}#isStoredTurnMainRunIdle`,
     "turn/mainRun/updated is rare per thread; measured 0.013 ms vs 0.012 ms",

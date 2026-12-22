@@ -8,6 +8,7 @@ import {
   createThread,
   getLatestStoredConversationOutlineSequence,
   getLatestThreadSequence,
+  getOwnerUserId,
   getThread,
   getThreadEventRewriteGeneration,
   getThreadEventStructuralGeneration,
@@ -72,6 +73,7 @@ async function fixture() {
     source: { type: "local_path", hostId: host.id, path: root },
   });
   const created = createThread(db, noopNotifier, {
+    createdByUserId: getOwnerUserId(db),
     projectId: project.id,
     providerId: "codex",
   });

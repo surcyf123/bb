@@ -2129,6 +2129,19 @@ const openTurnInputCaches = new WeakMap<
   Map<string, OpenTurnInputCacheEntry>
 >();
 
+const prepareLatestThreadSequences = (db: DbQueryConnection) =>
+  db
+    .select({
+      latestSequence: sql<number | null>`(
+        SELECT MAX(latest.sequence)
+        FROM ${events} AS latest INDEXED BY events_thread_sequence_idx
+        WHERE latest.thread_id = requested.value
+      )`,
+      threadId: sql<string>`requested.value`,
+    })
+    .from(sql`json_each(${placeholder("threadIds")}) AS requested`)
+    .prepare();
+
 const prepareLatestThreadInterruption = (db: DbQueryConnection) =>
   db
     .select({ sequence: max(events.sequence) })
@@ -2182,16 +2195,15 @@ export function listOpenTurnInputAcceptedRowsByThreadIds(
     openTurnInputCaches.set(db, cache);
   }
   const latestSequences = new Map(
-    threadIds.map((threadId) => [
-      threadId,
-      getLatestThreadSequence(db, { threadId }),
-    ]),
+    prepareCachedQuery(db, prepareLatestThreadSequences)
+      .all({ threadIds: JSON.stringify(threadIds) })
+      .map((row) => [row.threadId, row.latestSequence ?? 0]),
   );
   const rows: StoredEventRow[] = [];
   const uncachedThreadIds: string[] = [];
   for (const threadId of threadIds) {
     const entry = cache.get(threadId);
-    const latestSequence = latestSequences.get(threadId) ?? -1;
+    const latestSequence = latestSequences.get(threadId) ?? 0;
     if (
       entry === undefined ||
       entry.generation !== getThreadEventStructuralGeneration(threadId) ||
@@ -2239,7 +2251,7 @@ export function listOpenTurnInputAcceptedRowsByThreadIds(
       cache.set(threadId, {
         generation: getThreadEventStructuralGeneration(threadId),
         rows: threadRows,
-        throughSequence: latestSequences.get(threadId) ?? -1,
+        throughSequence: latestSequences.get(threadId) ?? 0,
       });
       rows.push(...threadRows);
     }

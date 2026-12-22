@@ -377,8 +377,8 @@ describe("slow query index plans", () => {
           threadIds: [thread.id, "missing"],
         });
       });
-      expect(captured).toHaveLength(3);
-      const [latestSequences, , openInputs] = captured.map((query) =>
+      expect(captured).toHaveLength(2);
+      const [latestSequences, openInputs] = captured.map((query) =>
         queryPlanDetails({ db, ...query }),
       );
       expect(latestSequences).toContain(

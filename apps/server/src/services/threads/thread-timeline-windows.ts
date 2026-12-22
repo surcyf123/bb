@@ -25,6 +25,7 @@ import type { AppDeps } from "../../types.js";
 import type { ThreadTimelineSubscriber } from "../../ws/hub.js";
 import { observeTimelinePushTrace } from "../system/turn-trace.js";
 import {
+  type ThreadTimelineWindow,
   buildThreadTimelineWithProfile,
   resolveThreadTimelineSurface,
   THREAD_TIMELINE_DEFAULT_SEGMENT_LIMIT,
@@ -232,7 +233,7 @@ export function createThreadTimelineWindows(
       revision: prepared.revision,
       build: (previous) => {
         let expiresAt: number | null;
-        let response: ThreadTimelineResponse;
+        let response: ThreadTimelineWindow;
         if (offThread === null) {
           const built = buildThreadTimelineWithProfile(
             deps.db,
