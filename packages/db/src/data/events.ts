@@ -4710,8 +4710,9 @@ export function getTurnFinalAgentMessageEventRow(
 ): StoredEventRow | null {
   return (
     db
-      .select(storedEventRowFields)
-      .from(events)
+      .select(storedEventRowSqlFields(null))
+      // Without the hint SQLite walks the whole thread's messages back to this turn.
+      .from(sql`${events} INDEXED BY events_thread_turn_type_item_sequence_idx`)
       .where(
         and(
           eq(events.threadId, args.threadId),
@@ -5018,7 +5019,7 @@ export function isStoredTurnProviderCompactionRunning(
   const latestCompactionSequence = (type: ThreadEventType) =>
     db
       .select({ sequence: sql<number>`${events.sequence}` })
-      .from(sql`${events} INDEXED BY events_thread_type_item_kind_sequence_idx`)
+      .from(sql`${events} INDEXED BY events_thread_turn_type_item_sequence_idx`)
       .where(
         and(
           eq(events.threadId, args.threadId),
