@@ -168,7 +168,6 @@ const SELECTION_CHANGING_EVENT_TYPES: ReadonlySet<ThreadEventType> = new Set([
   "thread/goal/updated",
   "thread/goal/cleared",
   "thread/extensionState/updated",
-  "item/backgroundTask/progress",
 ]);
 
 const SELECTION_CHANGING_ITEM_KINDS: ReadonlySet<ThreadEventItemType> = new Set(
@@ -462,6 +461,7 @@ function lookupFromWiderSibling(
         delegatingItemIds: new Set(wider.delegatingItemIds),
         groupingContext: null,
         missingParentToolCallIds: new Set(wider.missingParentToolCallIds),
+        supersededProgressItemIds: new Set(),
       },
       wider.selection.rows,
     ),
@@ -527,6 +527,7 @@ interface SelectionExtension {
   delegatingItemIds: Set<string>;
   groupingContext: TimelineGroupingContext | null;
   missingParentToolCallIds: Set<string>;
+  supersededProgressItemIds: Set<string>;
 }
 
 interface SelectionExtensionScope {
@@ -726,7 +727,9 @@ function acceptsBackgroundTask(
   scope: SelectionExtensionScope,
   row: StoredEventRow,
 ): boolean {
-  if (row.itemKind !== "backgroundTask") return true;
+  if (row.itemKind !== "backgroundTask") {
+    return row.type !== "item/backgroundTask/progress";
+  }
   const itemId = row.itemId;
   if (itemId === null) return false;
   const { rows } = scope.entry.selection;
@@ -736,6 +739,26 @@ function acceptsBackgroundTask(
       itemIds: [itemId],
       threadId: scope.args.threadId,
     }).every((stateRow) => selectionHasRow(rows, stateRow));
+  }
+  if (row.type === "item/backgroundTask/progress") {
+    if (!isKeptByWindowTurnOrParent(scope, row)) return false;
+    let hasEarlierProgress = false;
+    for (const selected of rows) {
+      if (
+        selected.itemKind !== "backgroundTask" ||
+        selected.itemId !== itemId
+      ) {
+        continue;
+      }
+      if (!isKeptByWindowTurnOrParent(scope, selected)) return false;
+      if (selected.type === "item/backgroundTask/progress") {
+        hasEarlierProgress = true;
+      }
+    }
+    if (hasEarlierProgress) {
+      scope.extension.supersededProgressItemIds.add(itemId);
+    }
+    return true;
   }
   if (row.type !== "item/backgroundTask/completed") return false;
   return rows.every(
@@ -831,6 +854,7 @@ function listAppendableRows(
       delegatingItemIds: new Set(entry.delegatingItemIds),
       groupingContext: null,
       missingParentToolCallIds: new Set(entry.missingParentToolCallIds),
+      supersededProgressItemIds: new Set(),
     },
   };
   const rows =
@@ -1019,9 +1043,47 @@ export function lookupLatestTimelineSelection(
   if (appended === null) {
     return miss;
   }
+  const hasSupersededProgress =
+    appended.extension.supersededProgressItemIds.size > 0;
+  let baseRows = entry.selection.rows;
+  let baseDataChars = entry.dataChars;
+  let baseDecoded = entry.decoded;
+  if (hasSupersededProgress) {
+    const supersededIds = appended.extension.supersededProgressItemIds;
+    const keptRows: StoredEventRow[] = [];
+    const keptDecodedEvents: DecodedTimelineRows["events"][number][] | null =
+      baseDecoded === null ? null : [];
+    let keptDecodedBytes = baseDecoded?.dataBytes ?? 0;
+    let droppedDataChars = 0;
+    for (let index = 0; index < entry.selection.rows.length; index += 1) {
+      const row = entry.selection.rows[index]!;
+      const superseded =
+        row.type === "item/backgroundTask/progress" &&
+        row.itemKind === "backgroundTask" &&
+        row.itemId !== null &&
+        supersededIds.has(row.itemId);
+      if (superseded) {
+        droppedDataChars += row.data.length;
+        if (keptDecodedEvents !== null) {
+          keptDecodedBytes -= Buffer.byteLength(row.data, "utf8");
+        }
+        continue;
+      }
+      keptRows.push(row);
+      if (keptDecodedEvents !== null) {
+        keptDecodedEvents.push(baseDecoded!.events[index]!);
+      }
+    }
+    baseRows = keptRows;
+    baseDataChars -= droppedDataChars;
+    baseDecoded =
+      keptDecodedEvents === null
+        ? null
+        : { dataBytes: keptDecodedBytes, events: keptDecodedEvents };
+  }
   const budgetFloor: TimelineBudgetFloor = {
     sequence:
-      entry.budgetFloorSequence === undefined
+      entry.budgetFloorSequence === undefined || hasSupersededProgress
         ? findTimelineWindowBudgetFloorSequence(db, {
             threadId: args.threadId,
             sequenceStart: args.epochSequenceStart,
@@ -1065,7 +1127,7 @@ export function lookupLatestTimelineSelection(
         db,
         args,
         appended.extension,
-        entry.selection.rows.concat(appended.rows),
+        baseRows.concat(appended.rows),
       ),
     };
   }
@@ -1098,9 +1160,7 @@ export function lookupLatestTimelineSelection(
     ownedSequenceEnd: args.maxSeq + 1,
     paginationPage: args.page,
     rows:
-      appended.rows.length === 0
-        ? entry.selection.rows
-        : entry.selection.rows.concat(appended.rows),
+      appended.rows.length === 0 ? baseRows : baseRows.concat(appended.rows),
   };
   storeMemoEntry(memo, key, {
     ...entry,
@@ -1109,13 +1169,13 @@ export function lookupLatestTimelineSelection(
     budgetFloorSequence: budgetFloor.sequence,
     delegatingItemIds: appended.extension.delegatingItemIds,
     missingParentToolCallIds: appended.extension.missingParentToolCallIds,
-    dataChars: entry.dataChars + dataCharsOfRows(appended.rows),
+    dataChars: baseDataChars + dataCharsOfRows(appended.rows),
     decoded: null,
     hints,
     maxSeq: args.maxSeq,
     selection,
   });
-  return { ...miss, budgetFloor, decodedPrefix: entry.decoded, selection };
+  return { ...miss, budgetFloor, decodedPrefix: baseDecoded, selection };
 }
 
 export function rememberDecodedLatestTimelineSelection(

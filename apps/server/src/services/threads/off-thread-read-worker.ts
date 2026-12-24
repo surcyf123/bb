@@ -75,10 +75,10 @@ const port = parentPort;
 if (port === null) throw new Error("Off-thread read worker requires a parent");
 
 const WORKER_OUTLINE_CACHE_MAX_CHARS = 512_000_000;
-const WORKER_OUTLINE_CACHE_MAX_ENTRIES = 32;
-const WORKER_TIMELINE_MEMO_MAX_DATA_CHARS = 400_000_000;
-const WORKER_TIMELINE_MEMO_MAX_ENTRIES = 64;
-const WORKER_TIMELINE_MEMO_MAX_IDLE_ENTRIES = 32;
+const WORKER_OUTLINE_CACHE_MAX_ENTRIES = 64;
+const WORKER_TIMELINE_MEMO_MAX_DATA_CHARS = 800_000_000;
+const WORKER_TIMELINE_MEMO_MAX_ENTRIES = 128;
+const WORKER_TIMELINE_MEMO_MAX_IDLE_ENTRIES = 64;
 
 pinDatabaseDataVersion();
 setConversationOutlineCacheLimits({

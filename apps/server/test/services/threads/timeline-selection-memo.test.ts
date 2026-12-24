@@ -1318,4 +1318,37 @@ describe("latest timeline selection memo", () => {
       );
     });
   });
+
+  it("reuses the memo when backgroundTask progress appends inside the window", () => {
+    withTestThread((testThread) => {
+      const state = initialState();
+      const args = latestArgs("default");
+      append(testThread, [
+        ...startTurn(state),
+        {
+          data: { item: workflowTask("bg-progress-1", false) },
+          itemId: "bg-progress-1",
+          itemKind: "backgroundTask",
+          providerThreadId,
+          turnId: "turn-1",
+          type: "item/started",
+        },
+      ]);
+      expectWarmEqualsCold(testThread, args, "after start");
+      append(testThread, [workflowTaskUpdate("bg-progress-1", false)]);
+      const first = expectWarmEqualsCold(
+        testThread,
+        args,
+        "after first progress",
+      );
+      expect(selectionWasReused(first.profile)).toBe(true);
+      append(testThread, [workflowTaskUpdate("bg-progress-1", false)]);
+      const second = expectWarmEqualsCold(
+        testThread,
+        args,
+        "after second progress",
+      );
+      expect(selectionWasReused(second.profile)).toBe(true);
+    });
+  });
 });

@@ -1088,7 +1088,7 @@ describe("slow query index plans", () => {
     const [startedQuery, completedQuery] = captured;
     for (const query of [startedQuery!, completedQuery!]) {
       expect(queryPlanDetails({ db, ...query })).toContain(
-        "events_thread_type_item_kind_sequence_idx (thread_id=? AND type=? AND item_kind=?)",
+        "events_thread_turn_type_item_sequence_idx (thread_id=? AND turn_id=? AND type=?)",
       );
     }
     for (const query of captured) {
@@ -2526,5 +2526,131 @@ describe("slow query index plans", () => {
     expect(pruneDetails).not.toMatch(/SCAN provider_model_catalogs/u);
 
     db.$client.close();
+  });
+
+  it("caches active background task counts per thread across non-backgroundTask appends", () => {
+    const { db, thread } = setup();
+    try {
+      insertEvents(db, noopNotifier, [
+        {
+          threadId: thread.id,
+          scope: { kind: "thread" },
+          sequence: 1,
+          type: "item/started",
+          itemId: "bg-1",
+          itemKind: "backgroundTask",
+          parentToolCallId: null,
+          data: JSON.stringify({
+            item: {
+              id: "bg-1",
+              type: "backgroundTask",
+              status: "pending",
+              taskType: "local_agent",
+            },
+          }),
+        },
+      ]);
+
+      expect(
+        listActiveBackgroundTaskCountsByThreadIds(db, {
+          threadIds: [thread.id],
+        }),
+      ).toEqual([
+        {
+          threadId: thread.id,
+          activeWorkflowCount: 0,
+          activeBackgroundAgentCount: 1,
+          activeBackgroundCommandCount: 0,
+        },
+      ]);
+
+      const unchangedQueries = captureStatements(db, () => {
+        expect(
+          listActiveBackgroundTaskCountsByThreadIds(db, {
+            threadIds: [thread.id],
+          }),
+        ).toEqual([
+          {
+            threadId: thread.id,
+            activeWorkflowCount: 0,
+            activeBackgroundAgentCount: 1,
+            activeBackgroundCommandCount: 0,
+          },
+        ]);
+      });
+      expect(
+        unchangedQueries.some((q) =>
+          q.sql.includes("latest_background_task_state"),
+        ),
+      ).toBe(false);
+
+      insertEvents(db, noopNotifier, [
+        {
+          threadId: thread.id,
+          scope: { kind: "thread" },
+          sequence: 2,
+          type: "item/completed",
+          itemId: "msg-1",
+          itemKind: "agentMessage",
+          parentToolCallId: null,
+          data: JSON.stringify({
+            item: { id: "msg-1", type: "agentMessage", text: "hi" },
+          }),
+        },
+      ]);
+      const unrelatedQueries = captureStatements(db, () => {
+        expect(
+          listActiveBackgroundTaskCountsByThreadIds(db, {
+            threadIds: [thread.id],
+          }),
+        ).toEqual([
+          {
+            threadId: thread.id,
+            activeWorkflowCount: 0,
+            activeBackgroundAgentCount: 1,
+            activeBackgroundCommandCount: 0,
+          },
+        ]);
+      });
+      expect(
+        unrelatedQueries.some((q) =>
+          q.sql.includes("latest_background_task_state"),
+        ),
+      ).toBe(false);
+      const changeProbe = unrelatedQueries.find((q) =>
+        q.sql.includes("events_thread_type_item_kind_sequence_idx"),
+      );
+      expect(changeProbe).toBeDefined();
+      expect(queryPlanDetails({ db, ...changeProbe! })).toContain(
+        "USING COVERING INDEX events_thread_type_item_kind_sequence_idx",
+      );
+
+      insertEvents(db, noopNotifier, [
+        {
+          threadId: thread.id,
+          scope: { kind: "thread" },
+          sequence: 3,
+          type: "item/backgroundTask/completed",
+          itemId: "bg-1",
+          itemKind: "backgroundTask",
+          parentToolCallId: null,
+          data: JSON.stringify({
+            item: {
+              id: "bg-1",
+              type: "backgroundTask",
+              status: "completed",
+              taskType: "local_agent",
+            },
+          }),
+        },
+      ]);
+      expect(
+        listActiveBackgroundTaskCountsByThreadIds(db, {
+          threadIds: [thread.id],
+        }),
+      ).toEqual([]);
+    } finally {
+      db.$client.close();
+    }
   });
 });

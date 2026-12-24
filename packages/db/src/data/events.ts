@@ -3123,7 +3123,7 @@ export function listLatestOpenBackgroundTaskStateRowsForThread(
   return rows.sort((left, right) => left.sequence - right.sequence);
 }
 
-export function listActiveBackgroundTaskCountsByThreadIds(
+function listActiveBackgroundTaskCountsByThreadIdsUncached(
   db: DbQueryConnection,
   args: ListActiveBackgroundTaskCountsByThreadIdsArgs,
 ): ActiveBackgroundTaskCountRow[] {
@@ -3227,6 +3227,167 @@ export function listActiveBackgroundTaskCountsByThreadIds(
   });
 
   return rows.sort((left, right) =>
+    left.threadId < right.threadId
+      ? -1
+      : left.threadId > right.threadId
+        ? 1
+        : 0,
+  );
+}
+
+interface ActiveBackgroundTaskCountCacheEntry {
+  dataVersion: number;
+  generation: number;
+  row: ActiveBackgroundTaskCountRow | null;
+  throughSequence: number;
+}
+
+const ACTIVE_BACKGROUND_TASK_COUNT_CACHE_MAX_ENTRIES = 65_536;
+const activeBackgroundTaskCountCaches = new WeakMap<
+  DbConnection,
+  Map<string, ActiveBackgroundTaskCountCacheEntry>
+>();
+
+interface BackgroundTaskChangeScan {
+  afterSequence: number;
+  threadId: string;
+}
+
+function listChangedBackgroundTaskThreadIds(
+  db: DbQueryConnection,
+  scans: readonly BackgroundTaskChangeScan[],
+): Set<string> {
+  if (scans.length === 0) return new Set();
+  const startedType = "item/started" satisfies ThreadEventType;
+  const progressType =
+    "item/backgroundTask/progress" satisfies ThreadEventType;
+  const completedType =
+    "item/backgroundTask/completed" satisfies ThreadEventType;
+  const backgroundTaskItemKind =
+    "backgroundTask" satisfies ThreadEventItemType;
+  const rows = queryInSqliteVariableBatches({
+    dedupeKey: (scan) => scan.threadId,
+    fixedVariableCount: 4,
+    queryBatch: (batch) =>
+      db.all<{ hasChange: number; threadId: string }>(sql`
+        SELECT
+          requested.column1 AS threadId,
+          EXISTS (
+            SELECT 1
+            FROM ${events} AS candidate
+              INDEXED BY events_thread_type_item_kind_sequence_idx
+            WHERE candidate.thread_id = requested.column1
+              AND candidate.type IN (${startedType}, ${progressType}, ${completedType})
+              AND candidate.item_kind = ${backgroundTaskItemKind}
+              AND candidate.sequence > requested.column2
+          ) AS hasChange
+        FROM (VALUES ${sql.join(
+          batch.map((scan) => sql`(${scan.threadId}, ${scan.afterSequence})`),
+          sql`, `,
+        )}) AS requested
+      `),
+    values: scans,
+    variableCountPerValue: 2,
+  });
+  return new Set(
+    rows.filter((row) => row.hasChange === 1).map((row) => row.threadId),
+  );
+}
+
+export function listActiveBackgroundTaskCountsByThreadIds(
+  db: DbQueryConnection,
+  args: ListActiveBackgroundTaskCountsByThreadIdsArgs,
+): ActiveBackgroundTaskCountRow[] {
+  const threadIds = [...new Set(args.threadIds)];
+  if (threadIds.length === 0) return [];
+  const rootDb = rootConnectionOf(db);
+  if (rootDb === undefined || rootDb.$client.inTransaction) {
+    return listActiveBackgroundTaskCountsByThreadIdsUncached(db, {
+      threadIds,
+    });
+  }
+  let cache = activeBackgroundTaskCountCaches.get(rootDb);
+  if (cache === undefined) {
+    cache = new Map();
+    activeBackgroundTaskCountCaches.set(rootDb, cache);
+  }
+  const dataVersion = getDatabaseDataVersion(rootDb);
+  const latestSequences = new Map(
+    prepareCachedQuery(db, prepareLatestThreadSequences)
+      .all({ threadIds: JSON.stringify(threadIds) })
+      .map((row) => [row.threadId, row.latestSequence ?? 0]),
+  );
+  const checkScans: BackgroundTaskChangeScan[] = [];
+  const refreshThreadIds: string[] = [];
+  const unchangedEntries = new Map<
+    string,
+    ActiveBackgroundTaskCountCacheEntry
+  >();
+  for (const threadId of threadIds) {
+    const entry = cache.get(threadId);
+    const latestSequence = latestSequences.get(threadId) ?? 0;
+    const generation = getThreadEventRewriteGeneration(threadId);
+    if (
+      entry === undefined ||
+      entry.dataVersion !== dataVersion ||
+      entry.generation !== generation ||
+      entry.throughSequence > latestSequence
+    ) {
+      refreshThreadIds.push(threadId);
+      continue;
+    }
+    if (entry.throughSequence < latestSequence) {
+      checkScans.push({ afterSequence: entry.throughSequence, threadId });
+    } else {
+      unchangedEntries.set(threadId, entry);
+    }
+  }
+  if (checkScans.length > 0) {
+    const changedThreadIds = listChangedBackgroundTaskThreadIds(db, checkScans);
+    for (const scan of checkScans) {
+      if (changedThreadIds.has(scan.threadId)) {
+        refreshThreadIds.push(scan.threadId);
+      } else {
+        const entry = cache.get(scan.threadId)!;
+        entry.throughSequence = latestSequences.get(scan.threadId) ?? 0;
+        unchangedEntries.set(scan.threadId, entry);
+      }
+    }
+  }
+  const result: ActiveBackgroundTaskCountRow[] = [];
+  for (const [threadId, entry] of unchangedEntries) {
+    cache.delete(threadId);
+    cache.set(threadId, entry);
+    if (entry.row !== null) {
+      result.push({ ...entry.row });
+    }
+  }
+  if (refreshThreadIds.length > 0) {
+    const freshByThreadId = new Map(
+      listActiveBackgroundTaskCountsByThreadIdsUncached(db, {
+        threadIds: refreshThreadIds,
+      }).map((row) => [row.threadId, row]),
+    );
+    for (const threadId of refreshThreadIds) {
+      const row = freshByThreadId.get(threadId) ?? null;
+      cache.delete(threadId);
+      cache.set(threadId, {
+        dataVersion,
+        generation: getThreadEventRewriteGeneration(threadId),
+        row,
+        throughSequence: latestSequences.get(threadId) ?? 0,
+      });
+      if (row !== null) {
+        result.push({ ...row });
+      }
+    }
+  }
+  while (cache.size > ACTIVE_BACKGROUND_TASK_COUNT_CACHE_MAX_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+  return result.sort((left, right) =>
     left.threadId < right.threadId
       ? -1
       : left.threadId > right.threadId

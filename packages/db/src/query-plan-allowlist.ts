@@ -23,6 +23,14 @@ export const QUERY_PLAN_ALLOWLIST: readonly QueryPlanAllowlistEntry[] = [
     `${EVENTS}#listOpenTurnInputAcceptedRowsByThreadIds`,
     "One covering-index MAX seek per requested thread; the outer rows are the requested thread ids",
   ),
+  boundedCorrelatedEvents(
+    `${EVENTS}#listActiveBackgroundTaskCountsByThreadIds`,
+    "One covering-index MAX seek per requested thread; the outer rows are the requested thread ids",
+  ),
+  boundedCorrelatedEvents(
+    `${EVENTS}#listChangedBackgroundTaskThreadIds`,
+    "One covering-index EXISTS seek per advanced thread after its cached sequence",
+  ),
   acceptedEventsIndex(
     `${EVENTS}#isStoredTurnMainRunIdle`,
     "turn/mainRun/updated is rare per thread; measured 0.013 ms vs 0.012 ms",
