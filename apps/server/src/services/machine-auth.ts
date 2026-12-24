@@ -18,6 +18,8 @@ import { runSerialized } from "./lib/async-deduper.js";
 const AUTH_SECRET_FILE_NAME = "auth-secret";
 export const DAEMON_ENROLL_CONFIG_ID = "daemon-enroll";
 export const DAEMON_HOST_CONFIG_ID = "daemon-host";
+const DAEMON_ENROLL_KEY_PREFIX = "bbde_";
+const DAEMON_HOST_KEY_PREFIX = "bbdh_";
 const ENROLL_KEY_TTL_SECONDS = 60 * 15;
 const DAEMON_KEY_CACHE_TTL_MS = 30_000;
 const DAEMON_KEY_CACHE_MAX_ENTRIES = 1024;
@@ -161,7 +163,7 @@ export async function createMachineAuthService(
       apiKey([
         {
           configId: DAEMON_ENROLL_CONFIG_ID,
-          defaultPrefix: "bbde_",
+          defaultPrefix: DAEMON_ENROLL_KEY_PREFIX,
           enableMetadata: true,
           keyExpiration: {
             defaultExpiresIn: ENROLL_KEY_TTL_SECONDS,
@@ -171,7 +173,7 @@ export async function createMachineAuthService(
         },
         {
           configId: DAEMON_HOST_CONFIG_ID,
-          defaultPrefix: "bbdh_",
+          defaultPrefix: DAEMON_HOST_KEY_PREFIX,
           enableMetadata: true,
           references: "user",
           requireName: false,
@@ -390,6 +392,9 @@ export async function createMachineAuthService(
     async verifyDaemonHostKey(
       token: string,
     ): Promise<VerifyMachineKeyResult | null> {
+      if (!token.startsWith(DAEMON_HOST_KEY_PREFIX)) {
+        return null;
+      }
       const cacheKey = createHash("sha256").update(token).digest("hex");
       const startedAt = Date.now();
       const cached = daemonKeyCache.get(cacheKey);
