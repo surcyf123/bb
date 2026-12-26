@@ -15,7 +15,8 @@ KNOWN_FAILURES='drops connections already upgraded over the local network'
 
 cd "$(git rev-parse --show-toplevel)"
 git fetch -q origin "$BRANCH"
-git fetch -q --tags "$UPSTREAM" '+refs/heads/main:refs/remotes/upstream/main'
+# Only version tags: upstream moves desktop-latest and desktop-nightly.
+git fetch -q --no-tags "$UPSTREAM" '+refs/heads/main:refs/remotes/upstream/main' 'refs/tags/desktop-v*:refs/tags/desktop-v*'
 target=${1:-$(git tag -l 'desktop-v[0-9]*' --sort=-v:refname | grep -vm1 -- '-')}
 
 if [ -z "${1:-}" ] && git merge-base --is-ancestor "$target" "origin/$BRANCH"; then
