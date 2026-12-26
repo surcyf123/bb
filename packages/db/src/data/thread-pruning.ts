@@ -541,7 +541,7 @@ function advanceThreadPruningTransaction(
                   }>(sql`
                   SELECT sequence, ${hasContext} AS hasContext FROM events candidate INDEXED BY events_thread_type_sequence_idx
                   WHERE thread_id = ${threadId} AND sequence > ${window.afterSequence} AND sequence <= ${window.throughSequence} AND type = ${type}
-                  AND NOT EXISTS (SELECT 1 FROM events nested WHERE nested.thread_id = candidate.thread_id AND nested.turn_id = candidate.turn_id AND nested.type = 'turn/started' AND nested.parent_tool_call_id IS NOT NULL)
+                  AND NOT EXISTS (SELECT 1 FROM events nested INDEXED BY events_thread_turn_type_item_sequence_idx WHERE nested.thread_id = candidate.thread_id AND nested.turn_id = candidate.turn_id AND nested.type = 'turn/started' AND nested.parent_tool_call_id IS NOT NULL)
                   ORDER BY sequence
                 `);
                   for (const row of usage) {

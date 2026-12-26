@@ -1085,12 +1085,17 @@ describe("slow query index plans", () => {
     expect(isRunning("turn-without-compaction")).toBe(false);
 
     expect(captured).toHaveLength(3);
-    const [startedQuery, completedQuery] = captured;
+    const [startedQuery, completedQuery, acceptedQuery] = captured;
     for (const query of [startedQuery!, completedQuery!]) {
-      expect(queryPlanDetails({ db, ...query })).toContain(
-        "events_thread_turn_type_item_sequence_idx (thread_id=? AND turn_id=? AND type=?)",
+      const details = queryPlanDetails({ db, ...query });
+      expect(details).toContain(
+        "events_thread_type_item_kind_sequence_idx (thread_id=? AND type=? AND item_kind=?)",
       );
+      expect(details).not.toContain("USE TEMP B-TREE");
     }
+    expect(queryPlanDetails({ db, ...acceptedQuery! })).toContain(
+      "events_thread_turn_type_item_sequence_idx (thread_id=? AND turn_id=? AND type=?)",
+    );
     for (const query of captured) {
       expectNoThreadOnlyEventSeek(queryPlanDetails({ db, ...query }));
     }

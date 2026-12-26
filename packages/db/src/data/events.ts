@@ -106,6 +106,7 @@ const isRootTurnStartedEventData = isNull(events.parentToolCallId);
 const isNotNestedTurnUsageEvent = sql`NOT EXISTS (
   SELECT 1
   FROM events AS nested_turn_started
+    INDEXED BY events_thread_turn_type_item_sequence_idx
   WHERE nested_turn_started.thread_id = ${events.threadId}
     AND nested_turn_started.turn_id = ${events.turnId}
     AND nested_turn_started.type = 'turn/started'
@@ -2765,9 +2766,9 @@ export function getStoredTurnRequestEventForTurn(
         clientRequestId: sql<
           string | null
         >`json_extract(${events.data}, '$.clientRequestId')`,
-        sequence: events.sequence,
+        sequence: sql<number>`${events.sequence}`,
       })
-      .from(events)
+      .from(sql`${events} INDEXED BY events_thread_turn_type_item_sequence_idx`)
       .where(
         and(
           eq(events.threadId, args.threadId),
@@ -4869,10 +4870,64 @@ export function getTurnFinalAgentMessageEventRow(
   db: DbConnection,
   args: GetTurnFinalAgentMessageEventRowArgs,
 ): StoredEventRow | null {
+  const turnStart =
+    db
+      .select({ sequence: sql<number>`${events.sequence}` })
+      .from(sql`${events} INDEXED BY events_thread_turn_type_item_sequence_idx`)
+      .where(
+        and(
+          eq(events.threadId, args.threadId),
+          eq(events.turnId, args.turnId),
+          eq(events.type, "turn/started"),
+        ),
+      )
+      .orderBy(events.sequence)
+      .limit(1)
+      .get()?.sequence ?? null;
+  if (turnStart !== null) {
+    const turnEnd =
+      db
+        .select({ sequence: sql<number>`${events.sequence}` })
+        .from(
+          sql`${events} INDEXED BY events_thread_turn_type_item_sequence_idx`,
+        )
+        .where(
+          and(
+            eq(events.threadId, args.threadId),
+            eq(events.turnId, args.turnId),
+            eq(events.type, "turn/completed"),
+          ),
+        )
+        .orderBy(desc(events.sequence))
+        .limit(1)
+        .get()?.sequence ?? null;
+    const conditions: SQL[] = [
+      eq(events.threadId, args.threadId),
+      eq(events.type, "item/completed"),
+      eq(events.itemKind, "agentMessage"),
+      gte(events.sequence, turnStart),
+      eq(events.turnId, args.turnId),
+      isNull(events.parentToolCallId),
+    ];
+    if (turnEnd !== null) {
+      conditions.push(lte(events.sequence, turnEnd));
+    }
+    return (
+      db
+        .select(storedEventRowSqlFields(null))
+        .from(
+          sql`${events} INDEXED BY events_thread_type_item_kind_sequence_idx`,
+        )
+        .where(and(...conditions))
+        .orderBy(desc(events.sequence))
+        .limit(1)
+        .get() ?? null
+    );
+  }
   return (
     db
       .select(storedEventRowSqlFields(null))
-      // Without the hint SQLite walks the whole thread's messages back to this turn.
+      // Fallback for turns without a turn/started boundary.
       .from(sql`${events} INDEXED BY events_thread_turn_type_item_sequence_idx`)
       .where(
         and(
@@ -5159,7 +5214,7 @@ export function isStoredTurnMainRunIdle(
     .select({
       idle: sql<number>`json_extract(${events.data}, '$.state') = 'idle'`,
     })
-    .from(events)
+    .from(sql`${events} INDEXED BY events_thread_turn_type_item_sequence_idx`)
     .where(
       and(
         eq(events.threadId, args.threadId),
@@ -5180,7 +5235,7 @@ export function isStoredTurnProviderCompactionRunning(
   const latestCompactionSequence = (type: ThreadEventType) =>
     db
       .select({ sequence: sql<number>`${events.sequence}` })
-      .from(sql`${events} INDEXED BY events_thread_turn_type_item_sequence_idx`)
+      .from(sql`${events} INDEXED BY events_thread_type_item_kind_sequence_idx`)
       .where(
         and(
           eq(events.threadId, args.threadId),
@@ -5202,8 +5257,8 @@ export function isStoredTurnProviderCompactionRunning(
     return false;
   }
   const acceptedInput = db
-    .select({ sequence: events.sequence })
-    .from(events)
+    .select({ sequence: sql<number>`${events.sequence}` })
+    .from(sql`${events} INDEXED BY events_thread_turn_type_item_sequence_idx`)
     .where(
       and(
         eq(events.threadId, args.threadId),
