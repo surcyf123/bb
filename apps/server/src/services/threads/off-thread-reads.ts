@@ -260,11 +260,3 @@ export async function buildThreadTimelineOffThread(
   }
   return result as OffThreadTimelineResult;
 }
-
-export async function closeOffThreadReaders(): Promise<void> {
-  const active = [...readers.values()];
-  readers.clear();
-  consecutiveFailures = 0;
-  pausedUntil = 0;
-  await Promise.all(active.map(({ worker }) => worker.terminate()));
-}
