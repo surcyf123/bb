@@ -61,6 +61,10 @@ import {
   findAppendedEventRows,
   rememberAppendedEventRow,
 } from "./appended-event-rows.js";
+import {
+  forgetLatestThreadSequence,
+  getLatestThreadSequences,
+} from "./latest-thread-sequences.js";
 import { alias, unionAll } from "drizzle-orm/sqlite-core";
 import type Database from "better-sqlite3";
 import type { DbNotifier } from "../notifier.js";
@@ -506,6 +510,7 @@ function insertStoredEventRow(
   if (result.changes === 0) {
     return { id, inserted: false };
   }
+  forgetLatestThreadSequence(db, args.threadId);
   const root = rootConnectionOf(db);
   if (root !== undefined) {
     const row: StoredEventRow = {
@@ -1078,6 +1083,9 @@ function insertCopiedEventRowsFromSource(
     FROM json_each(${JSON.stringify(rows)}) AS copied
     JOIN ${events} AS source ON source.id = copied.value ->> '$.sourceId'
     ORDER BY copied.key`);
+  for (const threadId of new Set(rows.map((row) => row.threadId))) {
+    forgetLatestThreadSequence(db, threadId);
+  }
   if (result.changes !== rows.length) {
     throw new Error("Expected copied event row to be inserted");
   }
@@ -2130,19 +2138,6 @@ const openTurnInputCaches = new WeakMap<
   Map<string, OpenTurnInputCacheEntry>
 >();
 
-const prepareLatestThreadSequences = (db: DbQueryConnection) =>
-  db
-    .select({
-      latestSequence: sql<number | null>`(
-        SELECT MAX(latest.sequence)
-        FROM ${events} AS latest INDEXED BY events_thread_sequence_idx
-        WHERE latest.thread_id = requested.value
-      )`,
-      threadId: sql<string>`requested.value`,
-    })
-    .from(sql`json_each(${placeholder("threadIds")}) AS requested`)
-    .prepare();
-
 const prepareLatestThreadInterruption = (db: DbQueryConnection) =>
   db
     .select({ sequence: max(events.sequence) })
@@ -2195,11 +2190,7 @@ export function listOpenTurnInputAcceptedRowsByThreadIds(
     cache = new Map();
     openTurnInputCaches.set(db, cache);
   }
-  const latestSequences = new Map(
-    prepareCachedQuery(db, prepareLatestThreadSequences)
-      .all({ threadIds: JSON.stringify(threadIds) })
-      .map((row) => [row.threadId, row.latestSequence ?? 0]),
-  );
+  const latestSequences = getLatestThreadSequences(db, threadIds);
   const rows: StoredEventRow[] = [];
   const uncachedThreadIds: string[] = [];
   for (const threadId of threadIds) {
@@ -3313,11 +3304,7 @@ export function listActiveBackgroundTaskCountsByThreadIds(
     activeBackgroundTaskCountCaches.set(rootDb, cache);
   }
   const dataVersion = getDatabaseDataVersion(rootDb);
-  const latestSequences = new Map(
-    prepareCachedQuery(db, prepareLatestThreadSequences)
-      .all({ threadIds: JSON.stringify(threadIds) })
-      .map((row) => [row.threadId, row.latestSequence ?? 0]),
-  );
+  const latestSequences = getLatestThreadSequences(db, threadIds);
   const checkScans: BackgroundTaskChangeScan[] = [];
   const refreshThreadIds: string[] = [];
   const unchangedEntries = new Map<
@@ -5241,6 +5228,16 @@ export function isStoredTurnProviderCompactionRunning(
           eq(events.threadId, args.threadId),
           eq(events.type, type),
           eq(events.itemKind, "contextCompaction"),
+          // Without this bound, a turn that never compacted reads the row of
+          // every earlier compaction in the thread.
+          sql`${events.sequence} >= COALESCE((
+            SELECT MIN(turn_started.sequence)
+            FROM ${events} AS turn_started
+              INDEXED BY events_thread_turn_type_item_sequence_idx
+            WHERE turn_started.thread_id = ${args.threadId}
+              AND turn_started.turn_id = ${args.turnId}
+              AND turn_started.type = 'turn/started'
+          ), 0)`,
           eq(events.turnId, args.turnId),
           isNull(events.parentToolCallId),
         ),

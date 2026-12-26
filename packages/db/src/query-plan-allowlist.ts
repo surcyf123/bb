@@ -20,11 +20,7 @@ function boundedCorrelatedEvents(
 
 export const QUERY_PLAN_ALLOWLIST: readonly QueryPlanAllowlistEntry[] = [
   boundedCorrelatedEvents(
-    `${EVENTS}#listOpenTurnInputAcceptedRowsByThreadIds`,
-    "One covering-index MAX seek per requested thread; the outer rows are the requested thread ids",
-  ),
-  boundedCorrelatedEvents(
-    `${EVENTS}#listActiveBackgroundTaskCountsByThreadIds`,
+    "packages/db/src/data/latest-thread-sequences.ts#readLatestThreadSequences",
     "One covering-index MAX seek per requested thread; the outer rows are the requested thread ids",
   ),
   boundedCorrelatedEvents(

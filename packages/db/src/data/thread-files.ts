@@ -8,6 +8,7 @@ import {
   retainedEventOutputs,
   threads,
 } from "../schema.js";
+import { forgetLatestThreadSequence } from "./latest-thread-sequences.js";
 import { queryInSqliteVariableBatches } from "./sqlite-variable-batches.js";
 import { markThreadPruningWork } from "./thread-pruning-work.js";
 
@@ -317,6 +318,7 @@ export function insertThreadHistoryRows(
         ${row.itemKind}, ${row.parentToolCallId}, ${row.data}, ${row.createdAt}
       )
     `);
+    forgetLatestThreadSequence(db, row.threadId);
   }
   for (const output of args.retained) {
     if (output.expiresAt <= args.now) continue;

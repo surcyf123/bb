@@ -1089,7 +1089,7 @@ describe("slow query index plans", () => {
     for (const query of [startedQuery!, completedQuery!]) {
       const details = queryPlanDetails({ db, ...query });
       expect(details).toContain(
-        "events_thread_type_item_kind_sequence_idx (thread_id=? AND type=? AND item_kind=?)",
+        "events_thread_type_item_kind_sequence_idx (thread_id=? AND type=? AND item_kind=? AND sequence>?)",
       );
       expect(details).not.toContain("USE TEMP B-TREE");
     }

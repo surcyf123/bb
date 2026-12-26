@@ -53,6 +53,10 @@ export function pinDatabaseDataVersion(): void {
   dataVersionPinned = true;
 }
 
+export function isDatabaseDataVersionPinned(): boolean {
+  return dataVersionPinned;
+}
+
 export function getDatabaseDataVersion(db: DbConnection): number {
   if (dataVersionPinned) return 0;
   const version: unknown = db.$client.pragma("data_version", { simple: true });

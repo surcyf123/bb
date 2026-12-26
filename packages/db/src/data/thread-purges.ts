@@ -1,6 +1,7 @@
 import { and, asc, eq, inArray, notExists, notInArray, sql } from "drizzle-orm";
 import type { DbQueryConnection } from "../connection.js";
 import { events, threadPurges, threads } from "../schema.js";
+import { forgetLatestThreadSequence } from "./latest-thread-sequences.js";
 
 const THREAD_PURGE_BATCHED_TABLES = [
   "thread_search_segments",
@@ -129,6 +130,7 @@ export function deleteThreadPurgeBatch(
     bytes += candidate.bytes;
   }
   if (eventIds.length > 0) {
+    forgetLatestThreadSequence(db, args.threadId);
     return db.delete(events).where(inArray(events.id, eventIds)).run().changes;
   }
   for (const table of THREAD_PURGE_BATCHED_TABLES) {
