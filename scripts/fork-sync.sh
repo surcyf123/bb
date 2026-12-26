@@ -54,6 +54,7 @@ done
 cd packages/bb-app
 version=$(node -p 'require("./package.json").version')
 tarball=$PWD/$(npm pack --silent | tail -n 1)
+pnpm smoke:tarball >/dev/null || { echo "packaged app FAILED to boot in $work"; exit 3; }
 echo "built $tarball"
 shasum -a 256 "$tarball"
 
