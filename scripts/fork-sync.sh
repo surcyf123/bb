@@ -17,7 +17,7 @@ cd "$(git rev-parse --show-toplevel)"
 git fetch -q origin "$BRANCH"
 # Only version tags: upstream moves desktop-latest and desktop-nightly.
 git fetch -q --no-tags "$UPSTREAM" '+refs/heads/main:refs/remotes/upstream/main' 'refs/tags/desktop-v*:refs/tags/desktop-v*'
-target=${1:-$(git tag -l 'desktop-v[0-9]*' --sort=-v:refname | grep -vm1 -- '-')}
+target=${1:-$(git tag -l 'desktop-v[0-9]*' --sort=-v:refname | sed -nE '/^desktop-v[0-9.]+$/{p;q;}')}
 
 if [ -z "${1:-}" ] && git merge-base --is-ancestor "$target" "origin/$BRANCH"; then
   echo "already on $target"
@@ -35,6 +35,8 @@ if ! git merge -q --no-edit "$target"; then
 fi
 
 pnpm install --frozen-lockfile >/dev/null
+# The server tests load the built plugins.
+pnpm build >/dev/null || { echo "build FAILED in $work"; exit 3; }
 pnpm exec turbo run typecheck --filter=@bb/db --filter=@bb/server --filter=@bb/app --filter=@bb/cli ||
   { echo "typecheck FAILED in $work"; exit 3; }
 for pkg in @bb/db @bb/server-contract @bb/server bb-plugin-provider-claude-code; do
@@ -49,7 +51,6 @@ for pkg in @bb/db @bb/server-contract @bb/server bb-plugin-provider-claude-code;
   echo "$pkg tests ok"
 done
 
-pnpm build >/dev/null
 cd packages/bb-app
 version=$(node -p 'require("./package.json").version')
 tarball=$PWD/$(npm pack --silent | tail -n 1)
