@@ -1979,8 +1979,7 @@ function readLatestThreadStates(
 // State rows are only ever appended or rewound. Pruning rewrites other rows, so
 // it must not cost a rescan of every state row in the thread.
 function threadStateGeneration(threadId: string): number {
-  return getConversationOutlineRewriteGenerations(threadId)
-    .exceptCompletedDeltas;
+  return getConversationOutlineRewriteGenerations(threadId).exceptPruning;
 }
 
 function latestThreadStateCache(db: DbConnection) {

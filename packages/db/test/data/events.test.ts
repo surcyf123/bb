@@ -2490,6 +2490,7 @@ describe("events", () => {
 
       bumpThreadEventRewriteGeneration(db, thread.id, "none");
       bumpThreadEventRewriteGeneration(db, thread.id, "completed-deltas");
+      bumpThreadEventRewriteGeneration(db, thread.id, "any", "pruning");
       expect(latestSequence()).toEqual([1]);
       expect(db.transaction(() => latestSequence())).toEqual([1]);
 

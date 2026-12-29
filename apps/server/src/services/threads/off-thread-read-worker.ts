@@ -29,6 +29,7 @@ const historySchema = z.object({
   outlineGenerations: z.object({
     all: z.number().int().nonnegative(),
     exceptCompletedDeltas: z.number().int().nonnegative(),
+    exceptPruning: z.number().int().nonnegative(),
   }),
 });
 const threadSchema = z.custom<Thread>(

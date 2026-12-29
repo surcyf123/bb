@@ -256,6 +256,37 @@ describe("timeline grouping context cache", () => {
     },
   );
 
+  it("keeps the context across pruning", () => {
+    withTestThread((testThread) => {
+      const threadId = testThread.thread.id;
+      const maxSeq = appendRows(testThread, [
+        turnStarted("turn-1"),
+        userRequest("request-1"),
+        accepted("request-1", "turn-1"),
+        delta("turn-1", "Hello"),
+        delta("turn-1", " world"),
+        {
+          data: {
+            item: { id: "message-1", text: "Hello world", type: "agentMessage" },
+          },
+          itemId: "message-1",
+          itemKind: "agentMessage",
+          turnId: "turn-1",
+          type: "item/completed",
+        },
+        turnCompleted("turn-1"),
+      ]);
+      const warm = expectCachedEqualsCold(testThread, maxSeq);
+
+      let removed = 0;
+      for (let pass = 0; pass < 20; pass += 1) {
+        removed += advanceThreadPruning(testThread.db, { threadId }).removed;
+      }
+      expect(removed).toBeGreaterThan(0);
+      expect(expectCachedEqualsCold(testThread, maxSeq)).toBe(warm);
+    });
+  });
+
   it("serves an older snapshot below a cached entry only when no context rows lie between them", () => {
     withTestThread((testThread) => {
       const olderMaxSeq = appendRows(testThread, [

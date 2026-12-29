@@ -1,7 +1,7 @@
 import { threadEventJoinsRunningTurn } from "@bb/thread-view";
 import {
+  getConversationOutlineRewriteGenerations,
   getDatabaseDataVersion,
-  getThreadEventRewriteGeneration,
   hasTimelineGroupingContextChangesInRange,
   listTimelineOrderingContext,
   type DbConnection,
@@ -233,7 +233,10 @@ export function getTimelineGroupingContext(
     orderingContexts.set(db, cache);
   }
   const key = JSON.stringify([args.threadId, args.sequenceStart]);
-  const generation = getThreadEventRewriteGeneration(args.threadId);
+  // Pruning never removes the turn and request rows this reads.
+  const generation = getConversationOutlineRewriteGenerations(
+    args.threadId,
+  ).exceptPruning;
   const dataVersion = getDatabaseDataVersion(db);
   const entries = (cache.get(key) ?? []).filter(
     (entry) =>

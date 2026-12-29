@@ -9,11 +9,14 @@ export type ConversationOutlineRewrite = "none" | "completed-deltas" | "any";
 export interface ConversationOutlineRewriteGenerations {
   all: number;
   exceptCompletedDeltas: number;
+  /** Unchanged by pruning, which only touches PRUNABLE_THREAD_EVENT_TYPES. */
+  exceptPruning: number;
 }
 
 const UNCHANGED_OUTLINE_GENERATIONS: ConversationOutlineRewriteGenerations = {
   all: 0,
   exceptCompletedDeltas: 0,
+  exceptPruning: 0,
 };
 const outlineGenerationsByThreadId = new Map<
   string,
@@ -36,6 +39,7 @@ export function bumpThreadEventRewriteGeneration(
   db: DbQueryConnection,
   threadId: string,
   outlineRewrite: ConversationOutlineRewrite = "any",
+  source: "pruning" | "rewrite" = "rewrite",
 ): void {
   generationsByThreadId.set(
     threadId,
@@ -50,6 +54,9 @@ export function bumpThreadEventRewriteGeneration(
     all: previous.all + 1,
     exceptCompletedDeltas:
       previous.exceptCompletedDeltas + (outlineRewrite === "any" ? 1 : 0),
+    exceptPruning:
+      previous.exceptPruning +
+      (outlineRewrite === "any" && source === "rewrite" ? 1 : 0),
   });
 }
 

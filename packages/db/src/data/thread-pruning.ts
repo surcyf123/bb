@@ -644,6 +644,7 @@ function advanceThreadPruningTransaction(
       db,
       result.threadId,
       result.outlineRewrite,
+      "pruning",
     );
   return result;
 }
