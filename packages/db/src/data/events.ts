@@ -3234,18 +3234,6 @@ export function listLatestOpenBackgroundTaskStateRowsForThread(
   const completed = alias(events, "completed_background_task_state");
   const latest = alias(events, "latest_open_background_task_state");
 
-  const latestSequences = db
-    .select({ sequence: max(latest.sequence) })
-    .from(latest)
-    .where(
-      and(
-        eq(latest.threadId, args.threadId),
-        eq(latest.itemKind, "backgroundTask"),
-        inArray(latest.type, [startedType, progressType]),
-        isNotNull(latest.itemId),
-      ),
-    )
-    .groupBy(latest.itemId);
   const completedItemIds = db
     .select({ itemId: completed.itemId })
     .from(completed)
@@ -3257,6 +3245,20 @@ export function listLatestOpenBackgroundTaskStateRowsForThread(
         isNotNull(completed.itemId),
       ),
     );
+  // Finished tasks leave here, before `data` is read: a long thread has thousands of them.
+  const latestSequences = db
+    .select({ sequence: max(latest.sequence) })
+    .from(latest)
+    .where(
+      and(
+        eq(latest.threadId, args.threadId),
+        eq(latest.itemKind, "backgroundTask"),
+        inArray(latest.type, [startedType, progressType]),
+        isNotNull(latest.itemId),
+        notInArray(latest.itemId, completedItemIds),
+      ),
+    )
+    .groupBy(latest.itemId);
 
   const rows = db
     .select(storedEventRowFields)
@@ -3266,7 +3268,6 @@ export function listLatestOpenBackgroundTaskStateRowsForThread(
         eq(events.threadId, args.threadId),
         inArray(events.sequence, latestSequences),
         sql`json_extract(${events.data}, '$.item.status') = 'pending'`,
-        notInArray(events.itemId, completedItemIds),
       ),
     )
     .all();
