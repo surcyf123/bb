@@ -23,9 +23,12 @@ import {
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { copyToClipboard } from "@get-bb/plugin/experimental-ui";
-import { Navigate } from "@get-bb/plugin";
-import { useEvent, useService } from "@get-bb/plugin/app";
+import {
+  experimental_copyToClipboard,
+  useBbNavigate,
+  useRealtime,
+  useRpc,
+} from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
 import {
   Collapsible,
@@ -73,9 +76,9 @@ import type {
   PoolStatus,
   AccountSelection,
 } from "./src/contracts.js";
+import type { accountPoolRpcContract } from "./src/rpc.js";
 import type { OAuthLoginStart } from "./src/oauth-login.js";
 import type { CodexDeviceLoginStart } from "./src/codex-device-login.js";
-import { AccountPool } from "./src/contract.js";
 import {
   accountPlan,
   DEFAULT_ACCOUNT_POOL_CONFIG,
@@ -85,6 +88,10 @@ import {
   statusSchema,
 } from "./src/contracts.js";
 import { blockingResetAt } from "./src/quota.js";
+import {
+  ACCOUNT_POOL_ACCOUNTS_CHANGED,
+  ACCOUNT_POOL_CONFIG_CHANGED,
+} from "./src/realtime.js";
 import { isNonImeKey } from "@/lib/ime-keyboard";
 
 type DialogState =
@@ -698,7 +705,7 @@ function useCopyToClipboard(text: string, selectFallback: () => void) {
   }, [text]);
 
   const copy = useCallback(() => {
-    void copyToClipboard({ text }).then((copied) => {
+    void experimental_copyToClipboard({ text }).then((copied) => {
       if (!copied) {
         selectFallback();
         setCopyState("manual");
@@ -881,8 +888,8 @@ function CardRow({
 }
 
 export function AccountPoolSettings() {
-  const pool = useService(AccountPool);
-  const navigate = useService(Navigate);
+  const rpc = useRpc<typeof accountPoolRpcContract>();
+  const navigate = useBbNavigate();
   const [status, setStatus] = useState<PoolStatus | null>(readCachedStatus);
   const [statusIsCached, setStatusIsCached] = useState(status !== null);
   const [config, setConfig] = useState<AccountPoolConfig | null>(null);
@@ -924,7 +931,7 @@ export function AccountPoolSettings() {
   }, []);
   const refresh = useCallback(async () => {
     try {
-      const next = await pool.status();
+      const next = await rpc.call("status.get", null);
       writeCachedStatus(next);
       if (!mounted.current) return;
       setStatus(next);
@@ -932,15 +939,15 @@ export function AccountPoolSettings() {
     } catch (loadError) {
       if (mounted.current) setError(errorText(loadError));
     }
-  }, [pool]);
+  }, [rpc]);
   const refreshConfig = useCallback(async () => {
     try {
-      const next = await pool.config();
+      const next = await rpc.call("config.get", null);
       if (mounted.current) applyConfig(next);
     } catch (loadError) {
       if (mounted.current) setError(errorText(loadError));
     }
-  }, [applyConfig, pool]);
+  }, [applyConfig, rpc]);
   useEffect(() => {
     mounted.current = true;
     void refresh();
@@ -949,8 +956,12 @@ export function AccountPoolSettings() {
       mounted.current = false;
     };
   }, [refresh, refreshConfig]);
-  useEvent(AccountPool, "accountsChanged", () => void refresh());
-  useEvent(AccountPool, "configChanged", () => void refreshConfig());
+  useRealtime(ACCOUNT_POOL_ACCOUNTS_CHANGED, () => {
+    void refresh();
+  });
+  useRealtime(ACCOUNT_POOL_CONFIG_CHANGED, () => {
+    void refreshConfig();
+  });
   useEffect(() => {
     if (codexStep === null || loginDone !== null) return;
     const update = () =>
@@ -967,7 +978,7 @@ export function AccountPoolSettings() {
     let timer: ReturnType<typeof setTimeout> | null = null;
     const poll = async () => {
       try {
-        const result = await pool.pollCodexLogin({
+        const result = await rpc.call("codexLogin.poll", {
           sessionId: codexStep.sessionId,
         });
         if (cancelled) return;
@@ -988,7 +999,7 @@ export function AccountPoolSettings() {
       cancelled = true;
       if (timer !== null) clearTimeout(timer);
     };
-  }, [codexStep, loginDone, refresh, pool]);
+  }, [codexStep, loginDone, refresh, rpc]);
   const accounts = status?.accounts ?? [];
   const loginTarget =
     dialog?.kind === "claude-login" || dialog?.kind === "codex-login"
@@ -1057,7 +1068,7 @@ export function AccountPoolSettings() {
     markPending("config-switchThreshold", null);
     setThresholdError(null);
     try {
-      applyConfig(await pool.setConfig({ switchThreshold: value }));
+      applyConfig(await rpc.call("config.set", { switchThreshold: value }));
     } catch (saveError) {
       setThresholdError(errorText(saveError));
     } finally {
@@ -1070,7 +1081,7 @@ export function AccountPoolSettings() {
     setConfig({ ...config, accountSelection: next });
     setError(null);
     try {
-      applyConfig(await pool.setConfig({ accountSelection: next }));
+      applyConfig(await rpc.call("config.set", { accountSelection: next }));
     } catch (saveError) {
       setConfig(previous);
       setError(errorText(saveError));
@@ -1080,7 +1091,7 @@ export function AccountPoolSettings() {
     setDialog({ kind: "claude-login", target });
     setLoginDone(null);
     await run("claude-login", async () => {
-      const started = await pool.startLogin(target);
+      const started = await rpc.call("login.start", target);
       setLoginStep(started);
       setPastedCode("");
     });
@@ -1089,7 +1100,7 @@ export function AccountPoolSettings() {
     setDialog({ kind: "codex-login", target });
     setLoginDone(null);
     await run("codex-login", async () => {
-      setCodexStep(await pool.startCodexLogin(target));
+      setCodexStep(await rpc.call("codexLogin.start", target));
     });
   }
   async function startLogin(
@@ -1131,11 +1142,11 @@ export function AccountPoolSettings() {
     }
     await run(`${action}-${account.id}`, async () => {
       if (action === "toggle")
-        await pool[account.enabled ? "disableAccount" : "enableAccount"]({
+        await rpc.call(account.enabled ? "account.disable" : "account.enable", {
           id: account.id,
         });
       if (action === "refresh")
-        await pool.refreshUsage({ accountId: account.id });
+        await rpc.call("account.refreshUsage", { accountId: account.id });
     });
   }
   async function reorderAccounts(
@@ -1153,7 +1164,7 @@ export function AccountPoolSettings() {
     setOptimisticOrder({ provider, ids: accountIds });
     try {
       await run(`order-${provider}`, async () => {
-        await pool.reorderAccounts({ provider, accountIds });
+        await rpc.call("account.reorder", { provider, accountIds });
       });
     } finally {
       setOptimisticOrder(null);
@@ -1161,7 +1172,7 @@ export function AccountPoolSettings() {
   }
   function closeDialog(): void {
     if (dialog?.kind === "codex-login" && codexStep !== null)
-      void pool.cancelCodexLogin({ sessionId: codexStep.sessionId });
+      void rpc.call("codexLogin.cancel", { sessionId: codexStep.sessionId });
     setDialog(null);
     setLoginStep(null);
     setCodexStep(null);
@@ -1195,7 +1206,7 @@ export function AccountPoolSettings() {
                       void run(
                         "parent-mode",
                         async () => {
-                          await pool.setConfig({
+                          await rpc.call("config.set", {
                             parentMode: enabled ? "proxy" : "isolate",
                           });
                         },
@@ -1322,7 +1333,7 @@ export function AccountPoolSettings() {
                                       void run(
                                         `rotate-${host.hostId}`,
                                         async () => {
-                                          await pool.rotateToken({
+                                          await rpc.call("token.rotate", {
                                             machine: host.hostId,
                                           });
                                         },
@@ -1420,7 +1431,7 @@ export function AccountPoolSettings() {
                       void run(
                         `routing-${provider.id}`,
                         async () => {
-                          await pool.setRouting({
+                          await rpc.call("routing.set", {
                             provider: provider.id,
                             enabled,
                           });
@@ -1518,7 +1529,7 @@ export function AccountPoolSettings() {
                   }
                   onClick={() =>
                     void run(`priority-${selectedAccount.id}`, async () => {
-                      await pool.setPriority({
+                      await rpc.call("account.setPriority", {
                         accountId: selectedAccount.id,
                         priority: Number(priority),
                       });
@@ -1558,7 +1569,7 @@ export function AccountPoolSettings() {
                   }
                   onClick={() =>
                     void run("api-key", async () => {
-                      await pool.addAccount({
+                      await rpc.call("account.add", {
                         provider: "claude",
                         apiKey: apiKey.trim(),
                         label: null,
@@ -1602,7 +1613,7 @@ export function AccountPoolSettings() {
                   disabled={pending.has(`remove-${selectedAccount.id}`)}
                   onClick={() =>
                     void run(`remove-${selectedAccount.id}`, async () => {
-                      await pool.removeAccount({
+                      await rpc.call("account.remove", {
                         id: selectedAccount.id,
                       });
                       setDialog(null);
@@ -1639,7 +1650,7 @@ export function AccountPoolSettings() {
             complete={() =>
               void run("complete-claude", async () => {
                 if (loginStep === null) return;
-                const added = await pool.completeLogin({
+                const added = await rpc.call("login.complete", {
                   sessionId: loginStep.sessionId,
                   pasted: pastedCode,
                 });

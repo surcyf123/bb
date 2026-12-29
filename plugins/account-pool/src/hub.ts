@@ -1,4 +1,4 @@
-import { sliceUtf16Head } from "@get-bb/plugin/server";
+import { experimental_sliceUtf16Head as sliceUtf16Head } from "@get-bb/plugin-sdk";
 import {
   retryAvailabilitySchema,
   type RetryAvailability,

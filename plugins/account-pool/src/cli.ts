@@ -1,10 +1,10 @@
 import {
-  CliError,
+  PluginCliError,
   cliCommand,
   defineCli,
-  type CliResult,
-} from "@get-bb/plugin/server";
-import type { Cli, Client } from "@get-bb/plugin";
+  type BbPluginApi,
+  type PluginCliResult,
+} from "@get-bb/plugin-sdk";
 import { setTimeout as wait } from "node:timers/promises";
 import {
   accountAddInputSchema,
@@ -228,7 +228,7 @@ function parseConfigUpdate(
   if (key === "parentMode") {
     return accountPoolConfigSetInputSchema.parse({ parentMode: value });
   }
-  throw new CliError(
+  throw new PluginCliError(
     "Config key must be anthropicUpstreamBaseUrl, codexUpstreamBaseUrl, switchThreshold, accountSelection, or parentMode.",
     { code: "invalid_value" },
   );
@@ -239,7 +239,7 @@ function json(value: object): string {
 }
 
 export function registerPoolCli(
-  cli: Client<typeof Cli>,
+  bb: Pick<BbPluginApi, "cli">,
   operations: PoolOperations,
   login: ClaudeOAuthLogin,
   codexLogin: CodexDeviceLogin,
@@ -249,7 +249,7 @@ export function registerPoolCli(
     provider: PoolProvider,
     target: LoginTarget,
     asJson: boolean,
-  ): Promise<CliResult> {
+  ): Promise<PluginCliResult> {
     if (provider === "codex") {
       const started = await codexLogin.start(target);
       return {
@@ -284,7 +284,7 @@ export function registerPoolCli(
           ].join("\n")}\n`,
     };
   }
-  cli.register(
+  bb.cli.register(
     defineCli({
       name: "pool",
       summary:
@@ -348,7 +348,7 @@ export function registerPoolCli(
               );
             }
             if (provider !== "claude") {
-              throw new CliError(
+              throw new PluginCliError(
                 "Anthropic API keys require --provider claude.",
                 { code: "invalid_value" },
               );
@@ -384,7 +384,7 @@ export function registerPoolCli(
               (candidate) => candidate.id === id,
             );
             if (account === undefined) {
-              throw new CliError(`Account ${id} does not exist.`, {
+              throw new PluginCliError(`Account ${id} does not exist.`, {
                 code: "account_not_found",
               });
             }
@@ -433,7 +433,7 @@ export function registerPoolCli(
                   };
                 }
                 if (result.status === "error") {
-                  throw new CliError(result.message, {
+                  throw new PluginCliError(result.message, {
                     code: "codex_login_failed",
                   });
                 }
@@ -502,7 +502,7 @@ export function registerPoolCli(
               id: input.positionals.id,
             });
             if (!(await operations.remove(id))) {
-              throw new CliError(`Account ${id} does not exist.`, {
+              throw new PluginCliError(`Account ${id} does not exist.`, {
                 code: "account_not_found",
               });
             }
@@ -524,7 +524,7 @@ export function registerPoolCli(
             });
             const account = await operations.enable(id);
             if (account === null) {
-              throw new CliError(`Account ${id} does not exist.`, {
+              throw new PluginCliError(`Account ${id} does not exist.`, {
                 code: "account_not_found",
               });
             }
@@ -546,7 +546,7 @@ export function registerPoolCli(
             });
             const account = await operations.disable(id);
             if (account === null) {
-              throw new CliError(`Account ${id} does not exist.`, {
+              throw new PluginCliError(`Account ${id} does not exist.`, {
                 code: "account_not_found",
               });
             }
@@ -572,7 +572,7 @@ export function registerPoolCli(
           run: async (input) => {
             const raw = input.positionals.priority;
             if (!/^-?\d+$/.test(raw.trim())) {
-              throw new CliError(
+              throw new PluginCliError(
                 `invalid value '${raw}' for <priority>. Expected a whole number`,
                 { code: "invalid_value" },
               );
@@ -586,7 +586,7 @@ export function registerPoolCli(
               parsed.priority,
             );
             if (account === null) {
-              throw new CliError("Account not found.", {
+              throw new PluginCliError("Account not found.", {
                 code: "account_not_found",
               });
             }
@@ -645,7 +645,7 @@ export function registerPoolCli(
             });
             const account = await operations.refreshUsage(id);
             if (account === null) {
-              throw new CliError("Account not found.", {
+              throw new PluginCliError("Account not found.", {
                 code: "account_not_found",
               });
             }
@@ -839,14 +839,17 @@ export function registerPoolCli(
           run: async (input, ctx) => {
             const threadId = input.positionals["thread-id"];
             if (threadId === undefined) {
-              throw new CliError("missing required arguments: <thread-id>", {
-                code: "missing_required",
-                ...(ctx.threadId === undefined
-                  ? {}
-                  : {
-                      hint: `This thread is ${ctx.threadId}; re-run with bb pool bypass ${ctx.threadId}`,
-                    }),
-              });
+              throw new PluginCliError(
+                "missing required arguments: <thread-id>",
+                {
+                  code: "missing_required",
+                  ...(ctx.threadId === undefined
+                    ? {}
+                    : {
+                        hint: `This thread is ${ctx.threadId}; re-run with bb pool bypass ${ctx.threadId}`,
+                      }),
+                },
+              );
             }
             const parsed = bypassInputSchema.parse({
               threadId,

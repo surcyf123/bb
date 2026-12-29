@@ -1,6 +1,18 @@
+import type { JsonValue } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
-const jwtPayloadSchema = z.record(z.string(), z.json());
+const jsonValueSchema: z.ZodType<JsonValue> = z.lazy(() =>
+  z.union([
+    z.string(),
+    z.number(),
+    z.boolean(),
+    z.null(),
+    z.array(jsonValueSchema),
+    z.record(z.string(), jsonValueSchema),
+  ]),
+);
+
+const jwtPayloadSchema = z.record(z.string(), jsonValueSchema);
 export const CHATGPT_AUTH_CLAIM = "https://api.openai.com/auth";
 export const CHATGPT_PROFILE_CLAIM = "https://api.openai.com/profile";
 
