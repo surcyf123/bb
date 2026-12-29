@@ -1,17 +1,21 @@
-import type { PluginUi } from "@get-bb/plugin-sdk";
+import type { Client, Interactions } from "@get-bb/plugin";
 import { z } from "zod";
 import type { SignInNeed } from "./oauth/errors.js";
-import { SIGN_IN_RENDERER_ID } from "./renderer-ids.js";
+import { signInCard } from "./renderer-ids.js";
 import { addressLabel } from "./settings-text.js";
 
 const LABEL_MAX_LENGTH = 80;
+const CLOSE_AFTER_MS = 10_000;
 
 export const signInCardPayloadSchema = z.strictObject({
   connectionId: z.string(),
   name: z.string(),
   address: z.string(),
   reason: z.string().nullable(),
-  need: z.enum(["sign_in", "more_access"]),
+  need: z.enum(["sign_in", "more_access", "organization"]),
+  organization: z
+    .strictObject({ label: z.string(), covers: z.number() })
+    .optional(),
 });
 export type SignInCardPayload = z.infer<typeof signInCardPayloadSchema>;
 
@@ -32,10 +36,13 @@ export interface SignInPrompt {
 }
 
 export interface SignInPromptDependencies {
-  ui: Pick<PluginUi, "requestInput">;
+  interactions: Client<typeof Interactions>;
   connection(id: string): { id: string; name: string; url: string } | null;
   isSignedIn(connectionId: string): boolean;
+  organization(): { label: string; covers: number; ready: boolean } | null;
+  onSignedIn?(listener: (connectionId: string) => void): () => void;
   timeoutMs: number;
+  closeAfterMs?: number;
 }
 
 function clamp(text: string): string {
@@ -67,39 +74,81 @@ export function createSignInPrompt(
   ): Promise<SignInOutcome> => {
     const connection = deps.connection(connectionId);
     if (connection === null) return "declined";
+    const organization = need === "organization" ? deps.organization() : null;
+    if (need === "organization" && organization === null) return "declined";
+    const subject =
+      organization === null
+        ? connection.name
+        : `your organization (${organization.label})`;
     const payload: SignInCardPayload = {
       connectionId,
       name: connection.name,
       address: addressLabel(connection.url),
       reason,
       need,
+      ...(organization === null
+        ? {}
+        : {
+            organization: {
+              label: organization.label,
+              covers: organization.covers,
+            },
+          }),
     };
-    const result = await deps.ui.requestInput({
-      threadId,
-      rendererId: SIGN_IN_RENDERER_ID,
-      title: clamp(`Sign in to ${connection.name}`),
-      payload,
-      timeoutMs: deps.timeoutMs,
-      presentation: {
-        label: {
-          pending: clamp(`Waiting for a sign-in to ${connection.name}`),
-          completed: clamp(`Signed in to ${connection.name}`),
-        },
-      },
-      describeSubmission: () => ({
-        title: clamp(`Signed in to ${connection.name}`),
-      }),
+    const ready = (): boolean =>
+      need === "organization"
+        ? deps.organization()?.ready === true
+        : deps.isSignedIn(connectionId);
+    const watched = need === "organization" ? "@organization" : connectionId;
+    const close = new AbortController();
+    let signedInElsewhere: () => void = () => undefined;
+    const elsewhere = new Promise<"signed_in">((resolve) => {
+      signedInElsewhere = () => resolve("signed_in");
     });
+    const stop =
+      deps.onSignedIn?.((signedIn) => {
+        if (signedIn !== watched || !ready()) return;
+        signedInElsewhere();
+        setTimeout(() => close.abort(), deps.closeAfterMs ?? CLOSE_AFTER_MS);
+      }) ?? (() => undefined);
+    if (ready()) {
+      stop();
+      return "signed_in";
+    }
+    const answered = deps.interactions
+      .request(signInCard, payload, {
+        threadId,
+        title: clamp(`Sign in to ${subject}`),
+        timeoutMs: deps.timeoutMs,
+        presentation: {
+          label: {
+            pending: clamp(`Waiting for a sign-in to ${subject}`),
+            completed: clamp(`Signed in to ${subject}`),
+          },
+        },
+        describeSubmission: () => ({
+          title: clamp(`Signed in to ${subject}`),
+        }),
+        signal: close.signal,
+      })
+      .finally(stop);
+    answered.catch(() => undefined);
+    const result = await Promise.race([answered, elsewhere]);
+    if (result === "signed_in") return "signed_in";
     if (result.outcome === "cancelled") return "declined";
     if (!signInCardAnswerSchema.safeParse(result.value).success)
       return "declined";
+    if (need === "organization")
+      return deps.organization()?.ready === true ? "signed_in" : "declined";
     return deps.isSignedIn(connectionId) ? "signed_in" : "declined";
   };
 
   return {
     async ask({ threadId, connectionId, reason, need = "sign_in", signal }) {
-      if (deps.isSignedIn(connectionId)) return "signed_in";
-      const key = `${threadId}\u0000${connectionId}`;
+      if (need === "organization") {
+        if (deps.organization()?.ready === true) return "signed_in";
+      } else if (deps.isSignedIn(connectionId)) return "signed_in";
+      const key = `${threadId}\u0000${need === "organization" ? "@organization" : connectionId}`;
       let shared = open.get(key);
       if (shared === undefined) {
         shared = show(threadId, connectionId, reason, need).finally(() => {

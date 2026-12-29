@@ -1,28 +1,50 @@
 // @vitest-environment jsdom
 
+import { createDeferredPromise } from "@bb/test-helpers";
 import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  renderSlot,
-  type PluginRpcTestHandlers,
-} from "@get-bb/plugin-sdk/testing/app";
 import type {
-  ExperimentalEnvironmentState,
-  ExperimentalLiveFileTarget,
-  ExperimentalThreadState,
-  ExperimentalThreadTabProps,
-} from "@get-bb/plugin-sdk/app";
+  EnvironmentState,
+  LiveFileTarget,
+  ThreadState,
+  ThreadTabProps,
+} from "@get-bb/plugin/experimental-ui";
+import { renderSlot } from "@get-bb/plugin/testing/app";
 import {
   makeEnvironment,
   makeThreadWithRuntime,
 } from "@bb/test-helpers/domain-fixtures";
 import type { JsonValue } from "@get-bb/plugin-sdk";
-import { makeWorkspaceStatus } from "../../testing.js";
-import { gitRpcContract } from "../../rpc-contract.js";
+import {
+  makeWorkspaceStatus,
+  makeWorkspaceWorkingTree,
+} from "../../testing.js";
 import type { GitStatusRow } from "../../contract.js";
 import { makeDiffFileEntry } from "./diff-file-fixtures.js";
 import { DiffTab } from "./DiffTab.js";
 import { useDiffTabVisible } from "./diff-tab-visible.js";
+import {
+  gitService,
+  threadContext,
+  wire,
+  type GitHandlers,
+} from "../test-thread-context.js";
+
+vi.mock("@get-bb/plugin/app", async (original) => ({
+  ...(await original<typeof import("@get-bb/plugin/app")>()),
+  Outlet: ({
+    of,
+    slot,
+    props,
+  }: {
+    of: { id: string };
+    slot: string;
+    props: { environmentId: string };
+  }) =>
+    of.id === "bb--git/diff" && slot === "actions" ? (
+      <span>Actions for {props.environmentId}</span>
+    ) : null,
+}));
 
 vi.mock("@tanstack/react-virtual", () => ({
   useVirtualizer: ({ count }: { count: number }) => ({
@@ -34,18 +56,18 @@ vi.mock("@tanstack/react-virtual", () => ({
       })),
     getTotalSize: () => count * 40,
     measureElement: () => {},
-    scrollToIndex: () => {},
+    getOffsetForIndex: (index: number) => [index * 40, "start"],
   }),
 }));
 
 afterEach(cleanup);
 
-const PROPS: ExperimentalThreadTabProps = {
+const PROPS: ThreadTabProps = {
   threadId: "thr-1",
   environment: { id: "env-1" },
 };
 
-const RPC: Partial<PluginRpcTestHandlers<typeof gitRpcContract>> = {
+const RPC: GitHandlers = {
   status: ({ keys }) =>
     Object.fromEntries(
       keys.map((key) => [
@@ -77,40 +99,37 @@ function statusRows(row: GitStatusRow) {
     Object.fromEntries(keys.map((key) => [key, row]));
 }
 
-const SDK = {
-  environments: { get: async () => ({ path: "/work/env-1" }) },
-};
+const DETAILS = { path: "/work/env-1", hostId: "host-1" };
 
 function renderTab(
-  rpc: Partial<PluginRpcTestHandlers<typeof gitRpcContract>> = {},
+  rpc: GitHandlers = {},
   options: {
     environmentId?: string;
-    sdk?: {
-      environments: {
-        get: () => Promise<{ path: string | null; hostId?: string }>;
-      };
-    };
-    canOpenFileExternally?: (target: ExperimentalLiveFileTarget) => boolean;
+    details?: typeof DETAILS;
+    canOpenFileExternally?: (target: LiveFileTarget) => boolean;
     experimental_copyToClipboard?: (args: { text: string }) => Promise<boolean>;
     experimental_fixedTabTarget?: { tabId: string; target: JsonValue };
     tabVisible?: boolean;
   } = {},
 ) {
-  const { environmentId = "env-1", sdk = SDK, ...slotOptions } = options;
+  const {
+    environmentId = "env-1",
+    details = DETAILS,
+    ...slotOptions
+  } = options;
   return renderSlot(
     { component: DiffTab },
     { ...PROPS, environment: { id: environmentId } },
     {
-      rpc: { ...RPC, ...rpc } as PluginRpcTestHandlers<typeof gitRpcContract>,
-      experimental_rpcContract: gitRpcContract,
+      services: [gitService({ ...RPC, ...rpc })],
       pluginId: "bb--git",
-      sdk: sdk as never,
+      appContext: threadContext({}, details),
       ...slotOptions,
     },
   );
 }
 
-function VisibilityProbe(props: ExperimentalThreadTabProps) {
+function VisibilityProbe(props: ThreadTabProps) {
   return <output>{String(useDiffTabVisible(props))}</output>;
 }
 
@@ -149,11 +168,9 @@ describe("useDiffTabVisible", () => {
       { component: VisibilityProbe },
       { threadId: "thr-1", environment },
       {
-        rpc: { ...RPC, status: statusRows(row) } as PluginRpcTestHandlers<
-          typeof gitRpcContract
-        >,
-        experimental_rpcContract: gitRpcContract,
+        services: [gitService({ ...RPC, status: statusRows(row) })],
         pluginId: "bb--git",
+        appContext: threadContext(),
       },
     );
     await waitFor(() =>
@@ -164,7 +181,7 @@ describe("useDiffTabVisible", () => {
 
 function serverThread(
   workEnvironmentIds: readonly string[],
-): Record<string, ExperimentalThreadState> {
+): Record<string, ThreadState> {
   return {
     "thr-1": {
       status: "ready",
@@ -187,15 +204,21 @@ const WORKTREES: Readonly<Record<string, WorktreeFixture>> = {
   "env-paused": { tag: "Sandbox:app/bb/api", unavailableLabel: "Paused" },
 };
 
-function worktrees(): Record<string, ExperimentalEnvironmentState> {
+function worktrees(): Record<string, EnvironmentState> {
   return Object.fromEntries(
     Object.entries(WORKTREES).map(
-      ([id, fixture]): [string, ExperimentalEnvironmentState] => [
+      ([id, fixture]): [string, EnvironmentState] => [
         id,
         {
           status: "ready",
           environment: {
-            ...makeEnvironment({ id, path: `/work/${id}/app` }),
+            ...makeEnvironment({
+              id,
+              path: `/work/${id}/app`,
+              branchName: fixture.tag
+                .replace(/^.*:/, "")
+                .replace(/^[^/]*\//, ""),
+            }),
             label: "Worktree",
             workspaceTag: fixture.tag,
             unavailableLabel: fixture.unavailableLabel ?? null,
@@ -209,14 +232,13 @@ function worktrees(): Record<string, ExperimentalEnvironmentState> {
 
 function serverThreadOptions(
   workEnvironmentIds: readonly string[],
-  rpc: Partial<PluginRpcTestHandlers<typeof gitRpcContract>> = {},
+  rpc: GitHandlers = {},
 ) {
   return {
-    rpc: { ...RPC, ...rpc } as PluginRpcTestHandlers<typeof gitRpcContract>,
-    experimental_rpcContract: gitRpcContract,
+    services: [gitService({ ...RPC, ...rpc })],
     pluginId: "bb--git",
-    sdk: SDK as never,
-    threads: serverThread(workEnvironmentIds),
+
+    appContext: threadContext(serverThread(workEnvironmentIds)),
     environments: worktrees(),
   };
 }
@@ -247,7 +269,7 @@ function filesReadFor(
   environmentId: string,
 ): boolean {
   return callsAbout(rendered, environmentId).some(
-    (call) => call.method === "files",
+    (call) => call.method === wire("files"),
   );
 }
 
@@ -257,20 +279,25 @@ async function settle(): Promise<void> {
 
 describe("a thread that runs in no environment", () => {
   it("shows the diff of its first worktree, and of the one picked in the tab's own selector", async () => {
-    const rendered = renderServerThreadTab(["env-new", "env-old"]);
+    const rendered = renderSlot(
+      { component: DiffTab },
+      { threadId: "thr-1", environment: null },
+      serverThreadOptions(["env-new", "env-old"]),
+    );
+    expect(await screen.findByText("Actions for env-new")).toBeTruthy();
     await waitFor(() => expect(filesReadFor(rendered, "env-new")).toBe(true));
     expect(filesReadFor(rendered, "env-old")).toBe(false);
     const selector = screen.getByRole("button", { name: "Worktree" });
-    expect(selector.textContent).toBe("app/bb/new");
+    expect(selector.textContent).toBe("bb/new");
 
     fireEvent.keyDown(selector, { key: "Enter" });
-    fireEvent.click(
-      await screen.findByRole("menuitem", { name: "app/bb/old" }),
-    );
+    fireEvent.click(await screen.findByRole("menuitem", { name: "bb/old" }));
 
     await waitFor(() => expect(filesReadFor(rendered, "env-old")).toBe(true));
+    expect(await screen.findByText("Actions for env-old")).toBeTruthy();
+    expect(screen.queryByText("Actions for env-new")).toBeNull();
     expect(screen.getByRole("button", { name: "Worktree" }).textContent).toBe(
-      "app/bb/old",
+      "bb/old",
     );
   });
 
@@ -338,6 +365,51 @@ describe("a thread that runs in no environment", () => {
 });
 
 describe("DiffTab", () => {
+  const viewport = () => {
+    const toggle = screen.getByRole("button", { name: "Collapse a.ts" });
+    const element = toggle.closest(".overflow-y-auto");
+    if (!element) throw new Error("Missing diff scroll container");
+    return element;
+  };
+
+  it("starts at the first file when switching from all to uncommitted changes", async () => {
+    renderTab({
+      status: statusRows({
+        outcome: "available",
+        workspace: makeWorkspaceStatus({
+          workingTree: makeWorkspaceWorkingTree({
+            fileCount: 1,
+            hasUncommittedChanges: true,
+            state: "dirty_uncommitted",
+          }),
+        }),
+      }),
+      files: ({ target }) => ({
+        outcome: "available",
+        files: (target.type === "all" ? ["a.ts", "b.ts"] : ["a.ts"]).map(
+          (path) => makeDiffFileEntry({ path, loadMode: "on_demand" }),
+        ),
+        truncated: false,
+        shortstat: "",
+        mergeBaseRef: null,
+        initialPatches: [],
+        repos: [],
+      }),
+    });
+    const committed = await screen.findByRole("button", {
+      name: "Collapse b.ts",
+    });
+    viewport().scrollTop = 400;
+    fireEvent.keyDown(screen.getByRole("button", { name: "All changes" }), {
+      key: "Enter",
+    });
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: "Uncommitted changes" }),
+    );
+    await waitFor(() => expect(committed.isConnected).toBe(false));
+    expect(viewport().scrollTop).toBe(0);
+  });
+
   it("shows the status failure and retries the status read", async () => {
     const rendered = renderTab(
       {
@@ -347,7 +419,7 @@ describe("DiffTab", () => {
     );
     expect(await screen.findByText("Host is offline.")).toBeTruthy();
     const reads = () =>
-      rendered.rpcCalls.filter((call) => call.method === "status").length;
+      rendered.rpcCalls.filter((call) => call.method === wire("status")).length;
     const before = reads();
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(reads()).toBeGreaterThan(before));
@@ -356,21 +428,21 @@ describe("DiffTab", () => {
   it("reads no file list while the tab is not showing", async () => {
     const rendered = renderTab({}, { tabVisible: false });
     await waitFor(() =>
-      expect(rendered.rpcCalls.some((call) => call.method === "status")).toBe(
-        true,
-      ),
+      expect(
+        rendered.rpcCalls.some((call) => call.method === wire("status")),
+      ).toBe(true),
     );
     await new Promise((resolve) => setTimeout(resolve, 200));
-    expect(rendered.rpcCalls.some((call) => call.method === "files")).toBe(
-      false,
-    );
+    expect(
+      rendered.rpcCalls.some((call) => call.method === wire("files")),
+    ).toBe(false);
   });
 
   it("requests files with the merge base from its status read", async () => {
     const rendered = renderTab();
     await waitFor(() =>
       expect(
-        rendered.rpcCalls.find((call) => call.method === "files")?.input,
+        rendered.rpcCalls.find((call) => call.method === wire("files"))?.input,
       ).toMatchObject({ target: { type: "all" } }),
     );
   });
@@ -462,6 +534,102 @@ describe("DiffTab", () => {
       expect(previewCalls(rendered)).toHaveLength(1);
     });
 
+    it.each(["modified", "viewed", "deleted", "cancelled"] as const)(
+      "handles a %s jump outside the saved extension filter",
+      async (kind) => {
+        const environmentId = `env-filtered-jump-${kind}`;
+        const file = (path: string, deleted = false) =>
+          makeDiffFileEntry({
+            path,
+            changeKind: deleted ? "deleted" : "modified",
+            loadMode: "on_demand",
+          });
+        const target = file("README.md", kind === "deleted");
+        const done = file("done.ts");
+        const files = [
+          file("a.ts"),
+          target,
+          file("style.css"),
+          done,
+          file("old.ts", true),
+        ];
+        const rpc = {
+          files: () => ({ ...filesWithA(), files }),
+          viewed: () => ({
+            files: (kind === "viewed" ? [done, target] : [done]).map(
+              ({ path, revision }) => ({ path, revision }),
+            ),
+          }),
+        };
+        const toggleFilter = async (name: RegExp) => {
+          fireEvent.keyDown(
+            screen.getByRole("button", { name: "Filter files" }),
+            { key: "Enter" },
+          );
+          const item = await screen.findByRole("menuitemcheckbox", { name });
+          fireEvent.click(item);
+          fireEvent.keyDown(item, { key: "Escape" });
+          await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+        };
+        const waitForViewed = () =>
+          waitFor(() => {
+            expect(
+              screen
+                .getByRole("checkbox", { name: "Viewed a.ts" })
+                .hasAttribute("disabled"),
+            ).toBe(false);
+          });
+        const first = renderTab(rpc, { environmentId });
+        await waitForViewed();
+        await toggleFilter(/\.ts/);
+        await toggleFilter(/Viewed files/);
+        await toggleFilter(/Deleted files/);
+        expect(screen.queryByText(/README\.md/)).toBeNull();
+        first.unmount();
+
+        const delayed = createDeferredPromise<void>();
+        const jump = renderTab(
+          {
+            ...rpc,
+            viewed: async () => {
+              await delayed.promise;
+              return rpc.viewed();
+            },
+          },
+          {
+            environmentId,
+            experimental_fixedTabTarget: {
+              tabId: "diff",
+              target: { kind: "file", path: target.path },
+            },
+          },
+        );
+        await screen.findByRole("checkbox", { name: "Viewed a.ts" });
+        expect(viewport().scrollTop).toBe(0);
+        if (kind === "cancelled") {
+          fireEvent.wheel(viewport());
+          viewport().scrollTop = 15;
+        }
+        delayed.resolve();
+        await waitForViewed();
+        await settle();
+        expect(viewport().scrollTop).toBe(kind === "cancelled" ? 15 : 40);
+        expect(screen.getByText(/README\.md/)).toBeTruthy();
+        expect(screen.getByText(/a\.ts/)).toBeTruthy();
+        expect(screen.queryByText(/style\.css/)).toBeNull();
+        expect(Boolean(screen.queryByText(/done\.ts/))).toBe(kind === "viewed");
+        expect(Boolean(screen.queryByText(/old\.ts/))).toBe(kind === "deleted");
+        expect(previewCalls(jump)).toEqual([]);
+        await toggleFilter(/\.css/);
+        jump.unmount();
+
+        renderTab(rpc, { environmentId });
+        await waitForViewed();
+        expect(screen.getByText(/style\.css/)).toBeTruthy();
+        expect(screen.queryByText(/README\.md|done\.ts|old\.ts/)).toBeNull();
+      },
+    );
+
     it("stays on the diff when the requested file has changes", async () => {
       const rendered = renderTab(
         { files: filesWithA },
@@ -473,9 +641,9 @@ describe("DiffTab", () => {
         },
       );
       await waitFor(() =>
-        expect(rendered.rpcCalls.some((call) => call.method === "files")).toBe(
-          true,
-        ),
+        expect(
+          rendered.rpcCalls.some((call) => call.method === wire("files")),
+        ).toBe(true),
       );
       await new Promise((resolve) => setTimeout(resolve, 200));
       expect(previewCalls(rendered)).toEqual([]);
@@ -528,14 +696,7 @@ describe("DiffTab", () => {
         },
         {
           environmentId: "env-sub",
-          sdk: {
-            environments: {
-              get: async () => ({
-                path: "/work/app/frontend",
-                hostId: "host-1",
-              }),
-            },
-          },
+          details: { path: "/work/app/frontend", hostId: "host-1" },
           experimental_copyToClipboard: async ({ text }) => {
             copiedPaths.push(text);
             return true;

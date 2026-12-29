@@ -3,6 +3,8 @@ import {
   rpcInvalidationTags,
   type ContractTagDeclarations,
 } from "@get-bb/plugin-sdk/internal/rpc-tags";
+import { openTables } from "@get-bb/plugin/internal/tables";
+import { listenToThreadWrites } from "./plugin-thread-writes.js";
 import {
   createThreadEventGate,
   type ThreadEventGate,
@@ -43,13 +45,11 @@ import type {
   PluginBbSdk,
   PluginAgentToolResult,
   PluginAgents,
-  PluginBackground,
   PluginCli,
   PluginCliCommandInfo,
   PluginCliContext,
   PluginCliResult,
   PluginEnvironments,
-  PluginHooks,
   PluginHookHandler,
   PluginHookName,
   PluginEvents,
@@ -93,6 +93,7 @@ import type {
 import {
   KV_VALUE_MAX_BYTES,
   normalizeAgentToolRegistration,
+  normalizePluginToolSourceRegistration,
   normalizeCliRegistration,
   normalizeHttpRouteRegistration,
   normalizeInteractionRequest,
@@ -106,9 +107,9 @@ import {
   runPluginStorageMigrations,
   isStandardSchema,
   aiServiceAlreadyRegisteredMessage,
-  pluginHookAlreadyRegisteredMessage,
-  storePluginHook,
-  validateBackgroundServiceRegistration,
+  createPluginHooks,
+  createBackgroundRegistrar,
+  createProducts,
   validatePluginEnvironmentProviderDeclaration,
   type AnyPluginEnvironmentProviderDeclaration,
   validatePluginMachineProviderDeclaration,
@@ -116,14 +117,14 @@ import {
   providerDeclarationIconRefusal,
   providerIconRefusalMessage,
   undeclaredIconProblem,
-  validateProviderEnvContribution,
-  validateScheduleRegistration,
+  createContributionRegistry,
   validateSettingsUpdate,
   validatePluginAiServiceDeclaration,
   validatePluginProviderDeclaration,
 } from "@get-bb/plugin-sdk/internal/host-policy";
 import type {
   NormalizedPluginAiService,
+  NormalizedPluginToolSource,
   NormalizedPluginEnvironmentProvider,
   NormalizedPluginMachineProvider,
   NormalizedPluginProviderDeclaration,
@@ -140,9 +141,18 @@ import type {
 import { requestEnvironmentProviderRecheck } from "./plugin-environment-provider-registry.js";
 import { requestServerAccessRecheck } from "./plugin-server-access-registry.js";
 import {
+  listenOnLocalNetwork,
+  releaseLocalNetwork,
+} from "../server-routes/local-network.js";
+import {
   createPluginRpcCallerSdk,
   type PluginRpcCallerCredential,
 } from "./plugin-rpc-caller.js";
+import {
+  eventLoopTurnIsSpent,
+  nextEventLoopTurn,
+  waitForUnspentEventLoopTurn,
+} from "../system/event-loop-turn.js";
 import type { PluginInteractionResult } from "../interactions/pending-interactions.js";
 import type { PluginEventLog } from "./plugin-log.js";
 import {
@@ -273,6 +283,7 @@ type PluginSettingsListener = (
 
 export interface PluginApiHandle {
   api: BbPluginApi;
+  products: ReturnType<typeof createProducts>["bind"];
   disposeHooks: Array<() => void | Promise<void>>;
   /** Handlers recorded by `bb.onInstall`; run once after a fresh install. */
   installHandlers: Array<() => void | Promise<void>>;
@@ -289,7 +300,8 @@ export interface PluginApiHandle {
    * `threads.fork` call may have created until that call has returned to it.
    */
   threadEventGate: ThreadEventGate;
-  /** Hook handlers recorded by `bb.experimental_hooks.on`. */
+  /** Shared decision slots for V1 and Context entries. */
+  contributions: ReturnType<typeof createContributionRegistry>["records"];
   hooks: PluginHookRecords;
   environmentCompositions: Map<string, NormalizedPluginEnvironmentComposition>;
   environmentProviders: Map<string, NormalizedPluginEnvironmentProvider>;
@@ -302,6 +314,7 @@ export interface PluginApiHandle {
   httpRoutes: PluginHttpRouteRecord[];
   websocketRoutes: PluginWebSocketRouteRecord[];
   rpcHandlers: Map<string, PluginRpcHandler>;
+  registerRpc: PluginRpc["register"];
   hostWorkerExitHandlers: PluginHostWorkerExitHandler[];
   hostSignalHandlers: PluginHostSignalHandler[];
   backgroundServices: PluginBackgroundServiceRecord[];
@@ -317,7 +330,9 @@ export interface PluginApiHandle {
   agentConfigurationProvider: PluginAgentConfigurationProvider | null;
   instructionProvider: PluginInstructionProvider | null;
   mcpServersProvider: PluginMcpServersProvider | null;
+  toolSource: NormalizedPluginToolSource | null;
   mentionProviders: PluginMentionProviderRecord[];
+  readonly canOverlap: boolean;
   activate(): void;
   closeWebSockets(): void;
   invalidate(): void;
@@ -374,13 +389,67 @@ function withPluginThreadAttribution<
   return { ...args, ...attribution };
 }
 
-function wrapSdkForPlugin(
+function threadOperations(
   sdk: BbSdk,
   pluginId: string,
   threadEventGate: ThreadEventGate,
+): PluginBbSdk["threads"] {
+  return {
+    ...sdk.threads,
+    async getPluginMetadata(
+      args: Omit<ThreadPluginMetadataArgs, "pluginId"> & {
+        pluginId?: string;
+      },
+    ) {
+      return sdk.threads.getPluginMetadata({
+        ...args,
+        pluginId: args.pluginId ?? pluginId,
+      });
+    },
+    async experimental_listPluginMetadata(
+      args: Omit<PluginThreadMetadataListArgs, "pluginId"> & {
+        pluginId?: string;
+      },
+    ) {
+      return sdk.threads.experimental_listPluginMetadata({
+        ...args,
+        pluginId: args.pluginId ?? pluginId,
+      });
+    },
+    async updatePluginMetadata(
+      args: Omit<ThreadPluginMetadataUpdateArgs, "pluginId"> & {
+        pluginId?: string;
+      },
+    ) {
+      return sdk.threads.updatePluginMetadata({
+        ...args,
+        pluginId: args.pluginId ?? pluginId,
+      });
+    },
+    fork(args: ThreadForkArgs) {
+      return threadEventGate.track(() =>
+        sdk.threads.fork(withPluginThreadAttribution(args, pluginId)),
+      );
+    },
+    spawn(args: ThreadSpawnArgs) {
+      return threadEventGate.track(() =>
+        sdk.threads.spawn(withPluginThreadAttribution(args, pluginId)),
+      );
+    },
+    send(args) {
+      return sdk.threads.send({ ...args, originPluginId: pluginId });
+    },
+  };
+}
+
+function wrapSdkForPlugin(
+  sdk: BbSdk,
+  pluginId: string,
+  threads: PluginBbSdk["threads"],
 ): PluginBbSdk {
   return {
     ...sdk,
+    threads,
     environments: {
       ...sdk.environments,
       ...createRetiredEnvironmentMembers(sdk.plugins.callRpc),
@@ -388,52 +457,6 @@ function wrapSdkForPlugin(
         return sdk.environments.experimental_create(
           args.hold === "user" ? args : { ...args, pluginId },
         );
-      },
-    },
-    threads: {
-      ...sdk.threads,
-      async getPluginMetadata(
-        args: Omit<ThreadPluginMetadataArgs, "pluginId"> & {
-          pluginId?: string;
-        },
-      ) {
-        return sdk.threads.getPluginMetadata({
-          ...args,
-          pluginId: args.pluginId ?? pluginId,
-        });
-      },
-      async experimental_listPluginMetadata(
-        args: Omit<PluginThreadMetadataListArgs, "pluginId"> & {
-          pluginId?: string;
-        },
-      ) {
-        return sdk.threads.experimental_listPluginMetadata({
-          ...args,
-          pluginId: args.pluginId ?? pluginId,
-        });
-      },
-      async updatePluginMetadata(
-        args: Omit<ThreadPluginMetadataUpdateArgs, "pluginId"> & {
-          pluginId?: string;
-        },
-      ) {
-        return sdk.threads.updatePluginMetadata({
-          ...args,
-          pluginId: args.pluginId ?? pluginId,
-        });
-      },
-      fork(args: ThreadForkArgs) {
-        return threadEventGate.track(() =>
-          sdk.threads.fork(withPluginThreadAttribution(args, pluginId)),
-        );
-      },
-      spawn(args: ThreadSpawnArgs) {
-        return threadEventGate.track(() =>
-          sdk.threads.spawn(withPluginThreadAttribution(args, pluginId)),
-        );
-      },
-      send(args) {
-        return sdk.threads.send({ ...args, originPluginId: pluginId });
       },
     },
   };
@@ -523,8 +546,17 @@ export function experimentValue(db: DbConnection, key: string): boolean {
   return experiments[key] === true;
 }
 
+const TABLES_FROM_CORE: Readonly<Record<string, readonly string[]>> = {
+  "bb--prompt-history": ["prompt_history_entries"],
+};
+
 export function createPluginApi(options: {
   recordPluginUse: () => void;
+  /** Only plugins that ship with bb keep tables in its database. */
+  bundled: boolean;
+  terminalShells: (
+    onDispose: (dispose: () => void) => void,
+  ) => BbPluginApi["internal_DO_NOT_USE_terminalShells"] | undefined;
   pluginId: string;
   pluginLog: PluginEventLog;
   db: DbConnection;
@@ -636,9 +668,35 @@ export function createPluginApi(options: {
   let invalidated = false;
   let activated = false;
   let wrappedSdk: PluginBbSdk | undefined;
+  let caller: BbSdk | undefined;
+  function callerSdk() {
+    assertLive();
+    const loopbackBaseUrl = getLoopbackBaseUrl();
+    if (!getSdk() || loopbackBaseUrl === undefined) {
+      throw new Error(
+        "bb.sdk is not available until the server is listening — " +
+          "use it inside handlers, services, or timers, not at factory load time",
+      );
+    }
+    return (caller ??= createPluginRpcCallerSdk({
+      baseUrl: loopbackBaseUrl,
+      token: rpcCaller.token,
+    }));
+  }
+  let operations: PluginBbSdk["threads"] | undefined;
+  function callerThreads() {
+    const sdk = callerSdk();
+    return (operations ??= threadOperations(sdk, pluginId, threadEventGate));
+  }
+  function callerProducts() {
+    const sdk = callerSdk();
+    return (wrappedSdk ??= wrapSdkForPlugin(sdk, pluginId, callerThreads()));
+  }
   let pendingNeedsConfiguration: string | null = null;
   const pendingRegistrationProblems: string[] = [];
   const pendingSharedPorts = new Map<string, readonly number[]>();
+  let declaredPorts = false;
+  const pendingWatches: Array<() => void> = [];
   const disposeHooks: Array<() => void | Promise<void>> = [];
   const installHandlers: Array<() => void | Promise<void>> = [];
   const settingsRecord: PluginApiHandle["settings"] = {
@@ -667,10 +725,6 @@ export function createPluginApi(options: {
     "message.cancelled": [],
     "experimental_thread.settled": [],
     "thread.unarchived": [],
-  };
-  const hooks: PluginHookRecords = {
-    "message.dispatch": null,
-    "thread.delete_finalize": null,
   };
   const environmentCompositions = new Map<
     string,
@@ -751,6 +805,10 @@ export function createPluginApi(options: {
   const kv: PluginKvStorage = {
     async get(key) {
       assertLive();
+      if (eventLoopTurnIsSpent()) {
+        await waitForUnspentEventLoopTurn();
+        assertLive();
+      }
       const raw = getPluginKvValue(db, pluginId, key);
       if (raw === undefined) return undefined;
       return JSON.parse(raw);
@@ -769,13 +827,19 @@ export function createPluginApi(options: {
         );
       }
       setPluginKvValue(db, pluginId, key, json);
+      if (eventLoopTurnIsSpent()) await nextEventLoopTurn();
     },
     async delete(key) {
       assertLive();
       deletePluginKvValue(db, pluginId, key);
+      if (eventLoopTurnIsSpent()) await nextEventLoopTurn();
     },
     async list(kvPrefix) {
       assertLive();
+      if (eventLoopTurnIsSpent()) {
+        await waitForUnspentEventLoopTurn();
+        assertLive();
+      }
       return listPluginKvKeys(db, pluginId, kvPrefix);
     },
   };
@@ -912,6 +976,16 @@ export function createPluginApi(options: {
     },
   };
 
+  const registerRpc: PluginRpc["register"] = (contract, handlers, options) => {
+    assertLive();
+    for (const [name, record] of normalizeRpcRegistration(
+      contract,
+      handlers,
+      rpcHandlers,
+      options,
+    ))
+      rpcHandlers.set(name, record);
+  };
   const rpc: PluginRpc = {
     experimental_whileWatched(method, handler) {
       assertLive();
@@ -919,10 +993,14 @@ export function createPluginApi(options: {
       if (!record) throw new Error(`Unknown RPC method: ${method}`);
       if (record.whileWatched)
         throw new Error(`RPC producer already registered: ${method}`);
-      if (!options.whileRpcWatched)
-        throw new Error("RPC watching is unavailable");
+      const watch = options.whileRpcWatched;
+      if (!watch) throw new Error("RPC watching is unavailable");
       record.whileWatched = true;
-      disposeHooks.push(options.whileRpcWatched(method, handler));
+      const start = () => {
+        disposeHooks.push(watch(method, handler));
+      };
+      if (activated) start();
+      else pendingWatches.push(start);
     },
     experimental_invalidate(tags) {
       assertLive();
@@ -932,17 +1010,7 @@ export function createPluginApi(options: {
       assertLive();
       optionsInvalidate(null);
     },
-    register(contract, handlers, options) {
-      assertLive();
-      for (const [name, record] of normalizeRpcRegistration(
-        contract,
-        handlers,
-        rpcHandlers,
-        options,
-      )) {
-        rpcHandlers.set(name, record);
-      }
-    },
+    register: registerRpc,
   };
 
   const realtime: PluginRealtime = {
@@ -952,32 +1020,14 @@ export function createPluginApi(options: {
     },
   };
 
-  const background: PluginBackground = {
-    service(name, service) {
-      assertLive();
-      backgroundServices.push(
-        validateBackgroundServiceRegistration(
-          name,
-          service,
-          backgroundServices,
-        ),
-      );
+  const background = createBackgroundRegistrar(
+    assertLive,
+    backgroundServices,
+    schedules,
+    (expression) => {
+      CronExpressionParser.parse(expression);
     },
-    schedule(name, cron, fn) {
-      assertLive();
-      schedules.push(
-        validateScheduleRegistration(
-          name,
-          cron,
-          fn,
-          schedules,
-          (expression) => {
-            CronExpressionParser.parse(expression);
-          },
-        ),
-      );
-    },
-  };
+  );
 
   const agentTools: PluginAgentToolRecord[] = [];
   const providerRegistrations = createStagedRegistrations({
@@ -1004,52 +1054,23 @@ export function createPluginApi(options: {
     isActivated: () => activated,
     disposeHooks,
   });
-  const providerEnvResolvers = new Map<string, PluginProviderEnvResolver>();
-  const providerEnvHealthResolvers = new Map<
-    string,
-    PluginProviderEnvHealthResolver
-  >();
-  let agentConfigurationProvider: PluginAgentConfigurationProvider | null =
-    null;
-  let instructionProvider: PluginInstructionProvider | null = null;
-  let mcpServersProvider: PluginMcpServersProvider | null = null;
+  const registry = createContributionRegistry(assertLive);
+  const { records: contributions } = registry;
+  const { providerEnvResolvers, providerEnvHealthResolvers } = contributions;
+  let toolSource: NormalizedPluginToolSource | null = null;
 
   const agents: PluginAgents = {
-    configure(provider) {
+    ...registry.agents,
+    experimental_registerToolSource(source) {
       assertLive();
-      if (agentConfigurationProvider !== null) {
-        throw new Error("agent configuration is already registered");
+      if (toolSource !== null) {
+        throw new Error("agent tool source is already registered");
       }
-      if (typeof provider !== "function") {
-        throw new Error(
-          "configure requires a provider function (context) => ({ tools, skills, instructions? })",
-        );
-      }
-      agentConfigurationProvider = provider;
-    },
-    contributeInstructions(provider) {
-      assertLive();
-      if (instructionProvider !== null) {
-        throw new Error("agent instructions are already registered");
-      }
-      if (typeof provider !== "function") {
-        throw new Error(
-          "contributeInstructions requires a provider function (ctx) => string | null",
-        );
-      }
-      instructionProvider = provider;
-    },
-    experimental_contributeMcpServers(provider) {
-      assertLive();
-      if (mcpServersProvider !== null) {
-        throw new Error("agent MCP servers are already registered");
-      }
-      if (typeof provider !== "function") {
-        throw new Error(
-          "experimental_contributeMcpServers requires a provider function (context) => servers | null",
-        );
-      }
-      mcpServersProvider = provider;
+      toolSource = normalizePluginToolSourceRegistration({
+        pluginId,
+        declaredIconNames,
+        source,
+      });
     },
     registerTool(tool: {
       name: string;
@@ -1239,6 +1260,7 @@ export function createPluginApi(options: {
     },
     declareSharedPorts(hostId, ports) {
       assertLive();
+      declaredPorts = true;
       if (activated) declareSharedPorts(hostId, ports);
       else {
         pendingSharedPorts.set(
@@ -1263,50 +1285,12 @@ export function createPluginApi(options: {
     },
   };
 
-  const experimental_hooks: PluginHooks = {
-    on(hook, handler) {
-      assertLive();
-      if (hooks[hook] !== null) {
-        // Two handlers from one plugin for one hook would make the order
-        // within the plugin invisible. Say so at registration rather than
-        // silently keeping one.
-        throw new Error(pluginHookAlreadyRegisteredMessage(hook));
-      }
-      storePluginHook(hooks, hook, handler);
-    },
-    async recheck(hook) {
-      assertLive();
-      // `thread.delete_finalize` is asked again on every purge pass, so only
-      // `message.dispatch` has a re-attempt to schedule. Resolves on
-      // SCHEDULING. The walk runs on a later macrotask, and the caller is not
-      // the one it reports to — a failed re-attempt lands on the row it
-      // failed, like every other background drain.
-      if (hook === "message.dispatch") requestQueueDrain();
-    },
-  };
-
+  const hooks = createPluginHooks(assertLive, (hook) => {
+    if (hook === "message.dispatch") requestQueueDrain();
+  });
   const providers: PluginProviders = {
     register: providerRegistrations.register,
-    experimental_contributeEnv(providerId, resolve) {
-      assertLive();
-      validateProviderEnvContribution(
-        "provider environment contribution",
-        providerId,
-        resolve,
-        providerEnvResolvers,
-      );
-      providerEnvResolvers.set(providerId, resolve);
-    },
-    experimental_contributeEnvHealth(providerId, resolve) {
-      assertLive();
-      validateProviderEnvContribution(
-        "provider environment health contribution",
-        providerId,
-        resolve,
-        providerEnvHealthResolvers,
-      );
-      providerEnvHealthResolvers.set(providerId, resolve);
-    },
+    ...registry.providers,
   };
 
   const experimental_environments: PluginEnvironments = {
@@ -1371,6 +1355,7 @@ export function createPluginApi(options: {
     },
   };
 
+  const releaseListeners = () => releaseLocalNetwork(serverAccessProviders);
   const experimental_serverAccess: import("@get-bb/plugin-sdk").PluginServerAccess =
     {
       register(declaration) {
@@ -1393,6 +1378,16 @@ export function createPluginApi(options: {
       recheck() {
         assertLive();
         requestServerAccessRecheck(options.pluginId);
+      },
+      listenOn(addresses) {
+        assertLive();
+        const listening = listenOnLocalNetwork(
+          serverAccessProviders,
+          addresses,
+        );
+        if (!disposeHooks.includes(releaseListeners))
+          disposeHooks.push(releaseListeners);
+        return listening;
       },
     };
 
@@ -1463,6 +1458,44 @@ export function createPluginApi(options: {
       assertLive();
       options.recordPluginUse();
     },
+    get internal_DO_NOT_USE_database() {
+      assertLive();
+      if (!options.bundled)
+        throw new Error(
+          "Only plugins that ship with bb can keep tables in its database for now. Use Storage.",
+        );
+      return openTables({
+        pluginId,
+        database: db,
+        adopted: TABLES_FROM_CORE[pluginId],
+        assertLive,
+      });
+    },
+    internal_DO_NOT_USE_onThreadWrite(event, listener) {
+      assertLive();
+      if (!options.bundled)
+        throw new Error(
+          "Only plugins that ship with bb can listen while bb saves a thread for now. Use the events of Threads.",
+        );
+      const stop = listenToThreadWrites(db, {
+        event,
+        listener,
+        onError: (error) =>
+          log.error(
+            `thread-writes/${event}: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`,
+          ),
+      });
+      disposeHooks.push(stop);
+      return stop;
+    },
+    get internal_DO_NOT_USE_terminalShells() {
+      assertLive();
+      const shells = options.terminalShells((dispose) => {
+        disposeHooks.push(dispose);
+      });
+      if (shells === undefined) throw new Error("This bb runs no terminals");
+      return shells;
+    },
     pluginId,
     log,
     settings,
@@ -1476,7 +1509,7 @@ export function createPluginApi(options: {
     providers,
     ui,
     events,
-    experimental_hooks,
+    experimental_hooks: hooks.api,
     experimental_environments,
     experimental_machines,
     experimental_serverAccess,
@@ -1485,23 +1518,7 @@ export function createPluginApi(options: {
     hosts,
     experimental_aiServices,
     get sdk(): PluginBbSdk {
-      assertLive();
-      const loopbackBaseUrl = getLoopbackBaseUrl();
-      if (!getSdk() || loopbackBaseUrl === undefined) {
-        throw new Error(
-          "bb.sdk is not available until the server is listening — " +
-            "use it inside handlers, services, or timers, not at factory load time",
-        );
-      }
-      wrappedSdk ??= wrapSdkForPlugin(
-        createPluginRpcCallerSdk({
-          baseUrl: loopbackBaseUrl,
-          token: rpcCaller.token,
-        }),
-        pluginId,
-        threadEventGate,
-      );
-      return wrappedSdk;
+      return callerProducts();
     },
     onDispose(hook) {
       assertLive();
@@ -1518,6 +1535,21 @@ export function createPluginApi(options: {
 
   return {
     api,
+    products: createProducts(
+      callerProducts,
+      threadEventHandlers["experimental_thread.events"],
+      {
+        agents,
+        providers,
+        ui,
+        realtime,
+        experimental_hooks: hooks.api,
+        experimental_environments,
+        experimental_machines,
+        http,
+        server,
+      },
+    ).bind,
     disposeHooks,
     installHandlers,
     settings: settingsRecord,
@@ -1525,7 +1557,8 @@ export function createPluginApi(options: {
     experimentsRead,
     threadEventHandlers,
     threadEventGate,
-    hooks,
+    contributions,
+    hooks: hooks.records,
     environmentCompositions,
     environmentProviders,
     machineProviders,
@@ -1533,6 +1566,7 @@ export function createPluginApi(options: {
     httpRoutes,
     websocketRoutes,
     rpcHandlers,
+    registerRpc,
     hostWorkerExitHandlers,
     hostSignalHandlers,
     backgroundServices,
@@ -1543,15 +1577,26 @@ export function createPluginApi(options: {
     providerEnvResolvers,
     providerEnvHealthResolvers,
     get agentConfigurationProvider() {
-      return agentConfigurationProvider;
+      return contributions.agentConfigurationProvider;
     },
     get instructionProvider() {
-      return instructionProvider;
+      return contributions.instructionProvider;
     },
     get mcpServersProvider() {
-      return mcpServersProvider;
+      return contributions.mcpServersProvider;
+    },
+    get toolSource() {
+      return toolSource;
     },
     mentionProviders,
+    get canOverlap() {
+      return (
+        backgroundServices.length === 0 &&
+        providerRegistrations.values().length === 0 &&
+        aiServiceRegistrations.values().length === 0 &&
+        !declaredPorts
+      );
+    },
     activate() {
       if (activated) return;
       assertLive();
@@ -1560,6 +1605,7 @@ export function createPluginApi(options: {
       );
       providerRegistrations.flush();
       aiServiceRegistrations.flush();
+      for (const start of pendingWatches.splice(0)) start();
       activated = true;
       const cliWarning = cliRecord.registration
         ? pluginCliCollisionWarning(pluginId, cliRecord.registration.name)

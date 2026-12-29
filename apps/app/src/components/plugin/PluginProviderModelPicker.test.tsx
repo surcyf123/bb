@@ -328,6 +328,110 @@ describe("PluginProviderModelPicker", () => {
     );
   });
 
+  it("steps through ranked choices, restores the previous effort and falls back for custom choices", () => {
+    const { queryClient, wrapper } = createQueryClientTestHarness();
+    cacheCatalog(queryClient, "codex", {
+      ...executionOptions([
+        model(
+          "ordered",
+          "OpenAI Ordered",
+          ["high", "medium", "low", "focus"],
+          true,
+        ),
+        model("custom", "OpenAI Custom", ["manual", "automatic"]),
+      ]),
+      providers: providers.map((entry) =>
+        entry.id === "codex"
+          ? {
+              ...entry,
+              reasoningLevels: [
+                { id: "focus", label: "Focus", icon: "Sparkles" },
+              ],
+            }
+          : entry,
+      ),
+    });
+
+    function ControlledPicker() {
+      const [value, setValue] = useState<ExperimentalProviderModelPickerValue>({
+        providerId: "codex",
+        model: "ordered",
+        reasoningLevel: "medium",
+      });
+      return <PluginProviderModelPicker value={value} onChange={setValue} />;
+    }
+    render(<ControlledPicker />, { wrapper });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Provider, model and reasoning" }),
+    );
+    const slider = screen.getByRole("slider", { name: "Reasoning effort" });
+    expect(slider.getAttribute("max")).toBe("2");
+    fireEvent.change(slider, { target: { value: "2" } });
+    expect(slider.getAttribute("aria-valuetext")).toBe("High");
+    const focus = screen.getByRole("button", { name: "Focus" });
+    expect(focus.querySelector('[data-icon="Sparkles"]')).not.toBeNull();
+    fireEvent.click(focus);
+    expect(
+      screen.getByRole("button", { name: "Reasoning Focus" }),
+    ).toBeDefined();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Focus", pressed: true }),
+    );
+    expect(slider.getAttribute("aria-valuetext")).toBe("High");
+    fireEvent.click(screen.getByRole("button", { name: "Custom" }));
+    expect(screen.queryByRole("slider")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /^Reasoning / }));
+    expect(screen.getByRole("radio", { name: "Automatic" })).toBeDefined();
+  });
+
+  it("offers Persistent only on models that advertise it", () => {
+    const { queryClient, wrapper } = createQueryClientTestHarness();
+    const levels = ["low", "medium", "high", "xhigh", "max", "ultra"];
+    const astra = model("gpt-6.3-astra", "OpenAI Astra", levels, true);
+    astra.supportedReasoningEfforts.push({
+      reasoningEffort: "persistent",
+      description: "Keep working on long-running tasks",
+    });
+    cacheCatalog(
+      queryClient,
+      "codex",
+      executionOptions([astra, model("gpt-6.2-sol", "OpenAI Sol", levels)]),
+    );
+    const onChange = vi.fn();
+    render(
+      <PluginProviderModelPicker
+        value={{
+          providerId: "codex",
+          model: astra.model,
+          reasoningLevel: "high",
+        }}
+        onChange={onChange}
+      />,
+      { wrapper },
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Provider, model and reasoning" }),
+    );
+    expect(screen.queryByRole("slider")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Reasoning High" }));
+    const persistent = screen.getByRole("radio", { name: "Persistent" });
+    expect(persistent.getAttribute("aria-description")).toBe(
+      "Keep working on long-running tasks",
+    );
+    fireEvent.click(persistent);
+    expect(onChange).toHaveBeenCalledWith(
+      expect.objectContaining({
+        model: astra.model,
+        reasoningLevel: "persistent",
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Sol" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Reasoning / }));
+    expect(screen.queryByRole("radio", { name: "Persistent" })).toBeNull();
+    expect(screen.getByRole("radio", { name: "Ultra" })).toBeDefined();
+  });
+
   it("normalizes a stale controlled selection after the catalog is verified", async () => {
     const { queryClient, wrapper } = createQueryClientTestHarness();
     cacheCatalog(

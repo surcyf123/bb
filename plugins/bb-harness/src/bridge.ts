@@ -16,13 +16,13 @@ import type {
   TaskId,
 } from "@earendil-works/pi-durable";
 import type {
-  experimental_PluginServerBridge,
-  experimental_PluginServerBridgeHost,
-} from "@get-bb/plugin-sdk";
+  ServerBridge,
+  ServerBridgeHost,
+} from "@get-bb/plugin/experimental";
 import {
   isStandaloneBuiltinCompactCommand,
   type ThreadDelta,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@get-bb/plugin/provider-bridge";
 import {
   ECHO_CONTEXT_WINDOW,
   ECHO_MODEL_ID,
@@ -39,6 +39,7 @@ import {
 import type { StopLedger } from "./machine-tools.js";
 import type { NestedCalls } from "./nested-calls.js";
 import type { PluginTools } from "./plugin-tools.js";
+import { attachEnvironmentUpdate } from "./prompt-sections.js";
 import { jobViewDeltas } from "./job-view.js";
 import {
   scriptJobTaskIds,
@@ -72,9 +73,7 @@ function pauseFor(ms: number): Promise<void> {
   });
 }
 
-type TurnStartParams = Parameters<
-  experimental_PluginServerBridge["turnStart"]
->[0];
+type TurnStartParams = Parameters<ServerBridge["turnStart"]>[0];
 
 interface RunStart {
   conversationId: ConversationId;
@@ -88,7 +87,7 @@ interface Run extends RunStart {
   lastView: RunView | null;
 }
 
-export interface PiBridge extends experimental_PluginServerBridge {
+export interface PiBridge extends ServerBridge {
   threadDeleted(threadId: string): Promise<void>;
   notice(threadId: string, key: string, text: string): Promise<void>;
   showJob(threadId: string, view: JobView, opening: boolean): Promise<void>;
@@ -100,7 +99,7 @@ export interface PiBridge extends experimental_PluginServerBridge {
 
 export interface PiBridgeArgs {
   harness: ServerHarness;
-  host: experimental_PluginServerBridgeHost;
+  host: ServerBridgeHost;
   log: (message: string, detail?: unknown) => void;
   presenters: ReadonlyMap<string, ToolPresenter>;
   stops?: StopLedger;
@@ -108,7 +107,11 @@ export interface PiBridgeArgs {
   agent?: AgentChoices;
   nested?: NestedCalls;
   pluginTools?: PluginTools;
-  agentChange?(turn: TurnAgentInput): Promise<AgentChange>;
+  restorePrompt?(
+    harness: Harness,
+    conversationId: ConversationId,
+  ): Promise<void>;
+  agentChange?(turn: TurnAgentInput): Promise<TurnAgentChange>;
   messageFor?(params: TurnStartParams, model: ModelRef): Promise<MessageOf>;
   idle?: Pick<IdleCompaction, "start" | "forget" | "dispose">;
   jobs?: Pick<ScriptJobs, "sweep" | "stopAll" | "list" | "stop" | "show">;
@@ -116,8 +119,14 @@ export interface PiBridgeArgs {
 }
 
 export interface TurnAgentInput {
+  conversation: Conversation;
+  model: ModelRef;
   pluginToolExtensions: readonly Extension[];
   instructions: string;
+}
+
+export interface TurnAgentChange extends AgentChange {
+  environmentUpdate?: string | undefined;
 }
 
 export interface AgentChoices {
@@ -357,12 +366,17 @@ export function createPiBridge(args: PiBridgeArgs): PiBridge {
     ];
   }
 
-  async function piInputFor(params: TurnStartParams, model: ModelRef) {
+  async function piInputFor(
+    params: TurnStartParams,
+    model: ModelRef,
+    environmentUpdate?: string,
+  ) {
     const message = await args.messageFor?.(params, model);
+    const base = message?.content ?? promptText(params.input);
     return {
       input: {
         type: "input" as const,
-        content: message?.content ?? promptText(params.input),
+        content: attachEnvironmentUpdate(base, environmentUpdate),
         requestId: params.clientRequestId,
       },
       warnings: message?.warnings ?? [],
@@ -567,6 +581,7 @@ export function createPiBridge(args: PiBridgeArgs): PiBridge {
       return false;
     }
     await args.pluginTools?.restore(harness, conversation.id);
+    await args.restorePrompt?.(harness, conversation.id);
     const agent = await conversation.agent(PI_CONTEXT);
     await args.nested?.preload(harness, conversation.id);
     track(threadId, {
@@ -603,6 +618,44 @@ export function createPiBridge(args: PiBridgeArgs): PiBridge {
         args.stopLeftover(task.record.memos);
       }
     }
+  }
+
+  async function endConversation(
+    threadId: string,
+  ): Promise<ConversationId | undefined> {
+    const conversation = await server.conversationOf(threadId);
+    if (conversation !== undefined) {
+      await requestThreadStop(conversation.id);
+      await args.jobs?.stopAll(conversation.id).catch((error: unknown) => {
+        args.log(
+          `the background scripts of thread ${threadId} were not stopped`,
+          error,
+        );
+      });
+      await args.idle?.forget(conversation.id).catch(() => undefined);
+    }
+    shownCompactions.delete(threadId);
+    publishedOptions.delete(threadId);
+    const forgotten = await server.forget(threadId);
+    if (forgotten === undefined) {
+      return undefined;
+    }
+    await workOf(threadId);
+    await args.outputs
+      ?.removeConversation(forgotten.conversationId)
+      .catch(() => undefined);
+    return forgotten.conversationId;
+  }
+
+  async function endSpokenConversation(
+    threadId: string,
+  ): Promise<ConversationId | undefined> {
+    const conversation = await server.conversationOf(threadId);
+    if (conversation === undefined) {
+      return undefined;
+    }
+    const { messages } = await conversation.context(PI_CONTEXT);
+    return messages.length === 0 ? undefined : endConversation(threadId);
   }
 
   async function abortUnfollowedWork(harness: Harness): Promise<void> {
@@ -858,10 +911,16 @@ export function createPiBridge(args: PiBridgeArgs): PiBridge {
 
   const started: PiBridge = {
     async threadStart(params) {
+      const ended = await endSpokenConversation(params.threadId);
       const conversation = await server.ensureConversation(
         params.threadId,
         settingsFor(params.options).model,
       );
+      if (ended !== undefined) {
+        args.log(
+          `thread ${params.threadId} started a new conversation ${conversation.id}: its conversation ${ended} was stopped and is no longer mapped`,
+        );
+      }
       return { providerThreadId: providerThreadIdFor(conversation.id) };
     },
 
@@ -887,19 +946,27 @@ export function createPiBridge(args: PiBridgeArgs): PiBridge {
       const { model } = settings;
       args.stops?.clear(conversation.id);
       args.nested?.clear(conversation.id);
+      const change = await args.agentChange?.({
+        conversation,
+        model,
+        pluginToolExtensions:
+          args.pluginTools?.use(
+            conversation.id,
+            params.dynamicTools,
+            params.dynamicToolNamespaces,
+          ) ?? [],
+        instructions: params.options.instructions ?? "",
+      });
+      const { environmentUpdate, ...agentPatch } = change ?? {};
       await conversation.configure(
         {
           ...settings,
-          ...(await args.agentChange?.({
-            pluginToolExtensions:
-              args.pluginTools?.use(conversation.id, params.dynamicTools) ?? [],
-            instructions: params.options.instructions ?? "",
-          })),
+          ...agentPatch,
         },
         PI_CONTEXT,
       );
       await args.pluginTools?.remember(await server.current(), conversation);
-      const message = await piInputFor(params, model);
+      const message = await piInputFor(params, model, environmentUpdate);
       const submission = await conversation.submit(
         {
           ...message.input,
@@ -1010,29 +1077,12 @@ export function createPiBridge(args: PiBridgeArgs): PiBridge {
     },
 
     async threadDeleted(threadId) {
-      const conversation = await server.conversationOf(threadId);
-      if (conversation !== undefined) {
-        await requestThreadStop(conversation.id);
-        await args.jobs?.stopAll(conversation.id).catch((error: unknown) => {
-          args.log(
-            `the background scripts of thread ${threadId} were not stopped`,
-            error,
-          );
-        });
-        await args.idle?.forget(conversation.id).catch(() => undefined);
-      }
-      shownCompactions.delete(threadId);
-      publishedOptions.delete(threadId);
-      const forgotten = await server.forget(threadId);
-      if (forgotten === undefined) {
+      const ended = await endConversation(threadId);
+      if (ended === undefined) {
         return;
       }
-      await workOf(threadId);
-      await args.outputs
-        ?.removeConversation(forgotten.conversationId)
-        .catch(() => undefined);
       args.log(
-        `thread ${threadId} was deleted: its work was stopped and its conversation ${forgotten.conversationId} is no longer mapped; pi-durable cannot delete a conversation, so its rows stay in ${server.storagePath}`,
+        `thread ${threadId} was deleted: its work was stopped and its conversation ${ended} is no longer mapped; pi-durable cannot delete a conversation, so its rows stay in ${server.storagePath}`,
       );
     },
 

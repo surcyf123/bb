@@ -1,3 +1,6 @@
+import { holdMessagesUntil } from "./services/plugins/plugin-thread-writes.js";
+import { createPromptHistory } from "./services/prompt-history.js";
+import { createStoredTimelines } from "./services/threads/stored-timelines.js";
 import { createDesktopAppUpdateService } from "./services/system/desktop-app-update.js";
 import { isSignInRequired } from "./services/access/require-sign-in.js";
 import {
@@ -18,6 +21,7 @@ import type { ServerConfig } from "@bb/config/server";
 import { isLoopbackHostname } from "@bb/config/loopback";
 import { toOptionalString } from "@bb/config/strings";
 import { createLogger } from "@bb/logger";
+import { isUndiciPausedParserFinishAssertion } from "@bb/process-utils";
 import {
   getAppSettings,
   getDisabledProviderIds,
@@ -39,7 +43,7 @@ import { SkillTreeRegistry } from "./services/skills/injected-skills.js";
 import { PluginHostArtifactRegistry } from "./services/plugins/plugin-host-artifact-registry.js";
 import { createProjectSkillIndexCache } from "./services/skills/skill-listing.js";
 import { createProviderLiveCommandsCache } from "./services/providers/provider-live-commands.js";
-import { createAiServiceRegistry } from "./services/ai/ai-service-registry.js";
+import { createAiServices } from "./services/ai/ai-services.js";
 import { createAppUpdateService } from "./services/system/app-update.js";
 import {
   createCliCommandService,
@@ -67,7 +71,10 @@ import {
   appInstallFromServerConfig,
   createTelemetryService,
 } from "./services/system/telemetry.js";
-import { TerminalSessionLifecycle } from "./services/terminals/terminal-session-lifecycle.js";
+import { createAgentSkills } from "./services/skills/agent-skills.js";
+import { createSkillRegistry } from "./services/skills/skill-registry.js";
+import { TerminalSessions } from "./services/terminals/terminal-sessions.js";
+import { TerminalShells } from "./services/terminals/terminal-shells.js";
 import { createLifecycleDedupers } from "./lifecycle-dedupers.js";
 import type { ServerLogger, ServerRuntimeConfig } from "./types.js";
 import { NotificationHub } from "./ws/hub.js";
@@ -83,11 +90,11 @@ import {
 } from "./services/server-move/pending-boot.js";
 import { Server as HttpServer } from "node:http";
 import {
-  LocalNetworkAccess,
-  setLocalNetworkAccess,
+  LocalNetworkListeners,
+  setLocalNetworkListeners,
 } from "./services/server-routes/local-network.js";
 import {
-  isLocalNetworkOn,
+  localNetworkPermission,
   refreshServerAccessOrigins,
 } from "./services/machines/server-access.js";
 import { createConnectHold } from "./services/server-move/connect-hold.js";
@@ -248,11 +255,16 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
   if (serverConfig.BB_SERVER_LAUNCH_ID !== undefined) {
     runtimeConfig.launchId = serverConfig.BB_SERVER_LAUNCH_ID;
   }
-  const terminalSessions = new TerminalSessionLifecycle({
+  const terminalShells = new TerminalShells({
     config: runtimeConfig,
     db,
     hub,
+  });
+  const terminalSessions = new TerminalSessions({
+    db,
+    hub,
     logger,
+    shells: terminalShells,
   });
   const bbAppManagedConfig = await createBbAppManagedConfigReloader({
     config: runtimeConfig,
@@ -283,11 +295,22 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     db,
   });
   const skillTreeRegistry = new SkillTreeRegistry();
+  const agentSkills = createAgentSkills(logger);
+  const skillRegistry = createSkillRegistry();
+  const promptHistory = createPromptHistory();
+  holdMessagesUntil(db, promptHistory.ready());
+  const storedTimelines = createStoredTimelines({
+    config: runtimeConfig,
+    db,
+    hub,
+    logger,
+    providerRegistry,
+  });
   const pluginHostArtifacts = new PluginHostArtifactRegistry();
   const projectSkillIndexes = createProjectSkillIndexCache();
   const providerLiveCommands = createProviderLiveCommandsCache();
-  const aiServices = createAiServiceRegistry({
-    onStatusChange: () => hub.notifySystem(["config-changed"]),
+  const aiServices = createAiServices({
+    changed: () => hub.notifySystem(["config-changed"]),
   });
   const pendingInteractions = new PendingInteractionLifecycle({
     config: runtimeConfig,
@@ -300,6 +323,7 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     providerRegistry,
     pluginHostArtifacts,
     aiServices,
+    agentSkills,
     skillTreeRegistry,
     telemetry,
     terminalSessions,
@@ -334,6 +358,7 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     pendingInteractions,
     pluginHostArtifacts,
     providerRegistry,
+    agentSkills,
     skillTreeRegistry,
     telemetry,
     terminalSessions,
@@ -425,9 +450,14 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
       projectSkillIndexes,
       providerLiveCommands,
       aiServices,
+      skillRegistry,
+      promptHistory,
+      storedTimelines,
+      agentSkills,
       skillTreeRegistry,
       telemetry,
       terminalSessions,
+      terminalShells,
       watchInterests,
       sharedPorts,
       walCheckpointer,
@@ -458,6 +488,7 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
       providerRegistry,
       pluginHostArtifacts,
       aiServices,
+      agentSkills,
       skillTreeRegistry,
       telemetry,
       terminalSessions,
@@ -490,6 +521,7 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     pluginHostArtifacts,
     aiServices,
     sharedPorts,
+    agentSkills,
     skillTreeRegistry,
     telemetry,
     terminalSessions,
@@ -507,11 +539,14 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     providerRegistry,
     pluginHostArtifacts,
     aiServices,
+    agentSkills,
     skillTreeRegistry,
     pluginSchedules: pluginService,
     plugins: pluginService,
     telemetry,
+    storedTimelines,
     terminalSessions,
+    terminalShells,
     walCheckpointer,
   };
   const providerModelCatalogPrewarm =
@@ -551,13 +586,13 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     throw new Error("The bb server listener must be an HTTP/1.1 server");
   }
   injectWebSocket(server);
-  const localNetwork = new LocalNetworkAccess({
+  const localNetwork = new LocalNetworkListeners({
     bindHost: serverConfig.BB_SERVER_BIND_HOST,
     port: serverConfig.BB_SERVER_PORT,
     logger,
-    isEnabled: () => isLocalNetworkOn({ db }),
+    permission: () => localNetworkPermission({ db }),
   });
-  setLocalNetworkAccess(localNetwork);
+  setLocalNetworkListeners(localNetwork);
   if (pendingServerMove === null) localNetwork.attach(server);
   const refreshAdvertisedRoutes = () =>
     refreshServerAccessOrigins({ db, hub, logger });
@@ -596,6 +631,10 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
         "This server already moved before it restarted; retiring without starting plugins",
       );
       providerRegistry.markRegistrationsSettled();
+      terminalSessions.pluginsStarted();
+      agentSkills.pluginsStarted();
+      skillRegistry.pluginsStarted();
+      promptHistory.pluginsStarted();
     } else {
       void startServerPlugins({
         dataDir: serverConfig.BB_DATA_DIR,
@@ -603,6 +642,10 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
         pluginService,
         providerRegistry,
       }).finally(() => {
+        terminalSessions.pluginsStarted();
+        agentSkills.pluginsStarted();
+        skillRegistry.pluginsStarted();
+        promptHistory.pluginsStarted();
         refreshAdvertisedRoutes();
         void serverMove.handlePluginsStarted();
       });
@@ -620,6 +663,10 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
       { moveId: pendingServerMove.moveId },
       "Server started in pending move mode; waiting for the target machine to activate it",
     );
+    terminalSessions.pluginsStarted();
+    agentSkills.pluginsStarted();
+    skillRegistry.pluginsStarted();
+    promptHistory.pluginsStarted();
   }
 
   let shutdownPromise: Promise<void> | null = null;
@@ -640,7 +687,7 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
       stopRouteRefresh();
       clearInterval(routeRefreshInterval);
       localNetwork.stop();
-      setLocalNetworkAccess(null);
+      setLocalNetworkListeners(null);
       if (sweepInterval !== null) {
         clearInterval(sweepInterval);
       }
@@ -680,6 +727,13 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
   }
 
   process.on("uncaughtException", (error: unknown) => {
+    if (isUndiciPausedParserFinishAssertion(error)) {
+      logger.warn(
+        { err: error },
+        "Contained undici assert(!this.paused) from a fetch response socket ending under backpressure (nodejs/undici#5360)",
+      );
+      return;
+    }
     if (pluginService.handleUncaughtException(error)) return;
     const message =
       error instanceof Error ? (error.stack ?? error.message) : String(error);

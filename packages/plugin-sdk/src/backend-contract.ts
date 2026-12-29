@@ -559,10 +559,13 @@ export interface ServerAccessProviderDeclaration {
   availability():
     | (import("./machine-provider.js").PluginMachineProviderAvailability & {
         serverUrl?: string;
+        /** More addresses of the same route, for a computer on several networks. */
+        otherUrls?: string[];
       })
     | Promise<
         import("./machine-provider.js").PluginMachineProviderAvailability & {
           serverUrl?: string;
+          otherUrls?: string[];
         }
       >;
   acquire(context: {
@@ -578,6 +581,21 @@ export interface ServerAccessProviderDeclaration {
   }): Promise<void>;
 }
 
+/** What bb answers on this computer's own network. */
+export interface ServerAccessListening {
+  /**
+   * Whether bb may answer there. The user decides in Settings → Machines, and
+   * bb also needs Require sign-in to be on.
+   */
+  permission: "allowed" | "off" | "sign-in-required";
+  /** The port that bb answers on. */
+  port: number;
+  /** Where bb answers now, without the addresses it could not open. */
+  addresses: string[];
+  /** Why bb could not open some addresses. */
+  error: string | null;
+}
+
 export interface PluginServerAccess {
   register(declaration: ServerAccessProviderDeclaration): void;
   /**
@@ -586,6 +604,12 @@ export interface PluginServerAccess {
    * which re-checks availability for Machines settings and creation banners.
    */
   recheck(): void;
+  /**
+   * Open bb's port on private IPv4 addresses of this computer, in place of the
+   * ones this plugin asked for before. bb opens them only while the user
+   * allows it, and closes them when the plugin stops.
+   */
+  listenOn(addresses: readonly string[]): ServerAccessListening;
 }
 
 export interface PluginMachines extends MachineBootstrapApi {
@@ -1263,6 +1287,12 @@ export interface PluginAgentToolContext {
   threadId: string;
   projectId: string;
   /**
+   * The id of this call's timeline row: the `callId` an
+   * `experimental_timelineRenderer` component receives for that row. Use it
+   * to tie what the plugin keeps about the call to the row that shows it.
+   */
+  callId: string;
+  /**
    * Aborts when the tool-call request is cancelled, the thread is stopped or
    * deleted, or this plugin is disposed. Opening a form with `bb.ui.requestInput`
    * detaches the call from its request: the agent receives a waiting notice,
@@ -1441,6 +1471,68 @@ export interface PluginAgentConfiguration {
 }
 
 /**
+ * A group of tools a plugin's tool source offers. See
+ * {@link PluginAgents.experimental_registerToolSource}.
+ */
+export interface ExperimentalPluginSourceToolNamespace {
+  /** 1 to 64 characters of `[a-zA-Z0-9_-]`, unique within the result.
+   * `plugins` is bb's own and refused. */
+  name: string;
+  /** One line about the group, written by the plugin, not by a service it
+   * reaches. Whitespace is collapsed and text past 120 characters is cut. */
+  description: string;
+}
+
+/**
+ * One tool a plugin's tool source offers a thread's agent. See
+ * {@link PluginAgents.experimental_registerToolSource}.
+ */
+export interface ExperimentalPluginSourceTool {
+  /** 1 to 64 characters of `[a-zA-Z0-9_-]`, unique within the result. */
+  name: string;
+  /** What the tool does, for the model. At most 4096 characters. */
+  description: string;
+  /** JSON-schema object (root `type: "object"`, at most 128 KiB serialized)
+   * for the arguments. Arguments reach {@link ExperimentalPluginToolSource.execute}
+   * unvalidated. */
+  inputSchema: Record<string, unknown>;
+  /** The `name` of one of the result's `namespaces`. A tool naming
+   * no listed namespace is left out. */
+  namespace?: string;
+}
+
+/** What a tool source's `list` returns. */
+export interface ExperimentalPluginToolSourceListing {
+  /** At most 128. */
+  tools: readonly ExperimentalPluginSourceTool[];
+  /**
+   * Groups for agents that group their tools: bb harness names each in its
+   * prompt and finds its tools on demand, so a namespace keeps its line while
+   * its tools change or while it has none. Agents that run on a machine get
+   * the tools without them. At most 128.
+   */
+  namespaces?: readonly ExperimentalPluginSourceToolNamespace[];
+}
+
+/** A plugin's per-thread tools. See
+ * {@link PluginAgents.experimental_registerToolSource}. */
+export interface ExperimentalPluginToolSource {
+  /** The tools for this thread's agent, or `null` for none. Synchronous; runs
+   * where `configure` runs, with the same context. */
+  list(
+    context: PluginAgentConfigurationContext,
+  ): ExperimentalPluginToolSourceListing | null;
+  /** Run one of the tools `list` offered this thread, by its name. */
+  execute(
+    name: string,
+    params: unknown,
+    ctx: PluginAgentToolContext,
+  ): PluginAgentToolResult | Promise<PluginAgentToolResult>;
+  /** How the transcript shows a call of any of these tools. */
+  presentation?: PluginRowPresentation;
+}
+
+/**
  * One HTTP MCP server a plugin adds to an agent session. See
  * {@link PluginAgents.experimental_contributeMcpServers}.
  */
@@ -1591,9 +1683,9 @@ export interface PluginProviderOptionDescriptor {
   description?: string;
   /** Host glyph name (`"Zap"`) or declared icon (`"<pluginId>/<name>"`, an
    * entry of this plugin's `bb.branding.experimental_icons`; any other plugin
-   * id or an undeclared name fails the load) shown beside a selected service
-   * tier. Host glyphs draw filled. Ignored for reasoning levels. Defaults to
-   * `"Zap"`. */
+   * id or an undeclared name fails the load). Service tiers default to
+   * `"Zap"`. On a reasoning level, an icon marks a separate mode button
+   * beside the effort slider. */
   experimental_icon?: string;
 }
 
@@ -2013,6 +2105,31 @@ export interface PluginAgents {
       context: PluginAgentConfigurationContext,
     ) => readonly ExperimentalPluginMcpServer[] | null,
   ): void;
+  /**
+   * Offer tools that differ per thread, such as the tools of the services a
+   * thread may use. `list` runs where `configure` runs (`thread.start` and
+   * `turn.submit`) with the same context, and its tools join the thread's
+   * dynamic tools as if registered with {@link registerTool}: a running
+   * session keeps the tools it started with, and bb harness takes a changed
+   * list at its next turn. A call of one of them goes to `execute` with the
+   * tool's name; bb routes it by the list it last got for that thread.
+   *
+   * Never both: a tool is not given to an agent session that also gets an MCP
+   * server from the same plugin through
+   * {@link experimental_contributeMcpServers} (the runtime drops it where the
+   * bridge takes HTTP MCP servers), so an agent with its own MCP client uses
+   * that and others use these tools.
+   *
+   * bb sorts the tools by namespace and name, and the namespaces by name, so
+   * the same listing gives the same tools in the same order every time.
+   *
+   * At most 128 tools and 128 namespaces. An entry that breaks a rule, or
+   * whose name another plugin's tool or source already uses, is dropped and
+   * logged, and so are a namespace another plugin's source already listed and
+   * the tools in it; a throw contributes nothing for that resolution. One
+   * source per factory execution. Experimental: see docs/api_to_audit.md.
+   */
+  experimental_registerToolSource(source: ExperimentalPluginToolSource): void;
 }
 
 /**
@@ -2458,6 +2575,15 @@ export type PluginBbSdk = Omit<BbSdk, "threads" | "environments"> & {
 export interface BbPluginApi {
   /** Internal: counts one meaningful use of a first-party plugin's UI. */
   internal_DO_NOT_USE_recordPluginUse(): void;
+  /** Internal: the shells behind bb's terminals, for the plugin that lists them. */
+  readonly internal_DO_NOT_USE_terminalShells: import("./terminals.js").TerminalShells;
+  /** Internal: opens this plugin's tables in bb's database. `@get-bb/plugin/tables` has its type. */
+  readonly internal_DO_NOT_USE_database: object;
+  /** Internal: runs a listener inside the transaction that changes a thread. */
+  internal_DO_NOT_USE_onThreadWrite(
+    event: string,
+    listener: (payload: unknown) => unknown,
+  ): () => void;
   /** The plugin's own id (namespaces storage, routes, commands). */
   readonly pluginId: string;
   /** Leveled, plugin-scoped logger. */

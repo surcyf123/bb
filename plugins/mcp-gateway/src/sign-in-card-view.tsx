@@ -1,19 +1,22 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import {
-  experimental_Icon as Icon,
-  useBbNavigate,
-  useRealtime,
-  useRpc,
-  type PluginPendingInteractionProps,
-} from "@get-bb/plugin-sdk/app";
+import { Icon } from "@get-bb/plugin/experimental-ui";
+import type { PendingInteractionProps } from "@get-bb/plugin/ui";
+import { Navigate } from "@get-bb/plugin";
+import { useEvent, useService } from "@get-bb/plugin/app";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import type { rpcContract } from "./server.js";
-import { signInEvent } from "./settings-text.js";
+import { McpGateway } from "./contract.js";
+import {
+  pastedCallbackUrl,
+  reasonSentence,
+  signInCallbackOrigin,
+  signInEvent,
+} from "./settings-text.js";
+import { ServerChoice, firstPick } from "./server-choice.js";
+import type { ServerChoiceView } from "./server-choice.js";
 import { signInCardPayloadSchema } from "./sign-in-card.js";
-
-type Contract = typeof rpcContract;
+import { ORGANIZATION_ID } from "./oauth/sign-in-ids.js";
 
 type Phase = "idle" | "starting" | "waiting" | "finishing" | "done";
 
@@ -25,19 +28,22 @@ export function SignInCard({
   interaction,
   submit,
   cancel,
-}: PluginPendingInteractionProps) {
+}: PendingInteractionProps) {
   const parsed = useMemo(
     () => signInCardPayloadSchema.safeParse(interaction.payload),
     [interaction.payload],
   );
-  const rpc = useRpc<Contract>();
-  const navigate = useBbNavigate();
+  const rpc = useService(McpGateway);
+  const navigate = useService(Navigate);
   const [phase, setPhase] = useState<Phase>("idle");
   const [url, setUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [needsClient, setNeedsClient] = useState<string | null>(null);
+  const [needsPaste, setNeedsPaste] = useState(false);
   const [pasting, setPasting] = useState(false);
   const [pasted, setPasted] = useState("");
+  const [choice, setChoice] = useState<ServerChoiceView | null>(null);
+  const [picked, setPicked] = useState<string | null>(null);
   const payload = parsed.success ? parsed.data : null;
   const connectionId = payload?.connectionId ?? null;
 
@@ -57,22 +63,38 @@ export function SignInCard({
   });
   const need = payload?.need ?? null;
 
-  useRealtime("sign-in", (event) => {
+  useEvent(McpGateway, "signInChanged", (event) => {
     const parsedEvent = signInEvent(event);
-    if (parsedEvent === null || parsedEvent.connectionId !== connectionId)
-      return;
+    const watched = need === "organization" ? ORGANIZATION_ID : connectionId;
+    if (parsedEvent === null || parsedEvent.connectionId !== watched) return;
     if (parsedEvent.outcome === "signed_in") void done();
     else if (parsedEvent.outcome === "failed") {
       setError(parsedEvent.message);
+      setPasting(false);
+      setPasted("");
       setPhase("idle");
     }
   });
 
   useEffect(() => {
+    if (need !== "organization") return;
+    let current = true;
+    void rpc
+      .organizationStatus({})
+      .then((status) => {
+        if (current && status.signedIn) void finish.current();
+      })
+      .catch(() => undefined);
+    return () => {
+      current = false;
+    };
+  }, [need, rpc]);
+
+  useEffect(() => {
     if (connectionId === null || need !== "sign_in") return;
     let current = true;
     void rpc
-      .call("connections.list", null)
+      .connectionsList()
       .then(({ connections }) => {
         const found = connections.find((entry) => entry.id === connectionId);
         if (
@@ -108,17 +130,45 @@ export function SignInCard({
   const start = async (): Promise<void> => {
     setPhase("starting");
     setError(null);
+    const origin = signInCallbackOrigin(window.location.origin);
     try {
-      const started = await rpc.call("connections.signIn", {
+      if (payload.need === "organization") {
+        const opened = await rpc.organizationSignIn(
+          origin === undefined ? {} : { origin },
+        );
+        setUrl(opened.authorizationUrl);
+        setNeedsPaste(origin === undefined);
+        setPasting(origin === undefined);
+        navigate.openUrl(opened.authorizationUrl);
+        setPhase("waiting");
+        return;
+      }
+      const started = await rpc.connectionsSignIn({
         connection: payload.connectionId,
-        origin: window.location.origin,
+        ...(origin === undefined ? {} : { origin }),
+        ...(choice !== null && picked !== null
+          ? { authorizationServer: picked }
+          : {}),
       });
+      if (started.status === "choose_server") {
+        setChoice(started);
+        setPicked(firstPick(started));
+        setPhase("idle");
+        return;
+      }
       if (started.status === "needs_client") {
         setNeedsClient(started.message);
         setPhase("idle");
         return;
       }
+      if (started.status === "signed_in") {
+        await done();
+        return;
+      }
       setUrl(started.authorizationUrl);
+      const fallback = origin === undefined;
+      setNeedsPaste(fallback);
+      setPasting(fallback);
       navigate.openUrl(started.authorizationUrl);
       setPhase("waiting");
     } catch (startError) {
@@ -128,25 +178,34 @@ export function SignInCard({
   };
 
   const finishPasted = async (): Promise<void> => {
+    if (phase !== "waiting") return;
+    const callbackUrl = pastedCallbackUrl(pasted);
+    if (callbackUrl === null) {
+      setError(
+        "Copy the whole address from the browser's address bar, starting with http.",
+      );
+      return;
+    }
     setPhase("finishing");
     setError(null);
     try {
-      await rpc.call("connections.finishSignIn", {
-        callbackUrl: pasted.trim(),
-      });
+      await rpc.connectionsFinishSignIn({ callbackUrl });
     } catch (finishError) {
       setError(errorMessage(finishError));
-      setPhase("waiting");
+      setPhase((current) => (current === "finishing" ? "waiting" : current));
     }
   };
 
   const waiting = phase === "waiting" || phase === "finishing";
   const busy =
     phase === "starting" || phase === "finishing" || phase === "done";
+  const organization = payload.organization ?? null;
   const title =
     payload.need === "more_access"
       ? `${payload.name} needs more access`
-      : `Sign in to ${payload.name}`;
+      : organization !== null
+        ? `Sign in to your organization (${organization.label})`
+        : `Sign in to ${payload.name}`;
 
   return (
     <div className="space-y-3 text-sm">
@@ -160,14 +219,22 @@ export function SignInCard({
       <div className="space-y-1">
         <p className="font-medium text-foreground">{title}</p>
         <p className="text-muted-foreground">
-          {payload.reason === null ? "" : `${payload.reason} `}
-          bb keeps the token; the agent never sees it.
+          {reasonSentence(payload.reason) === ""
+            ? ""
+            : `${reasonSentence(payload.reason)} `}
+          {organization === null
+            ? "bb keeps the token; the agent never sees it."
+            : `One sign-in covers ${organization.covers === 1 ? "this connection" : `${organization.covers} connections`}. bb keeps what it gets; the agent never sees it.`}
         </p>
       </div>
 
       {waiting ? (
         <div className="space-y-2 text-xs text-muted-foreground">
-          <p>Finish signing in in the tab that opened.</p>
+          <p>
+            {needsPaste
+              ? "Finish signing in in the tab that opened, then paste the address it ends on below."
+              : "Finish signing in in the tab that opened."}
+          </p>
           <p>
             <a
               className="text-foreground underline underline-offset-2"
@@ -219,13 +286,23 @@ export function SignInCard({
         </div>
       ) : null}
 
+      {choice === null || waiting ? null : (
+        <ServerChoice
+          id={`mcp-sign-in-card-server-${interaction.id}`}
+          choice={choice}
+          value={picked}
+          disabled={busy}
+          onChange={setPicked}
+        />
+      )}
+
       {needsClient === null ? null : (
         <div className="space-y-1 text-xs text-muted-foreground">
           <p className="break-words">{needsClient}</p>
           <button
             type="button"
             className="text-foreground underline underline-offset-2"
-            onClick={() => navigate.experimental_toSettings()}
+            onClick={() => navigate.toSettings()}
           >
             Use your own OAuth app in Settings
           </button>
@@ -251,7 +328,7 @@ export function SignInCard({
         <Button
           type="button"
           size="sm"
-          disabled={busy}
+          disabled={busy || (choice !== null && picked === null && !waiting)}
           onClick={() => void start()}
         >
           {phase === "starting"
@@ -262,7 +339,9 @@ export function SignInCard({
                 ? "Start again"
                 : payload.need === "more_access"
                   ? "Sign in again"
-                  : `Sign in to ${payload.name}`}
+                  : organization !== null
+                    ? `Sign in with ${organization.label}`
+                    : `Sign in to ${payload.name}`}
           <Icon name="ExternalLink" className="size-3.5" />
         </Button>
       </div>

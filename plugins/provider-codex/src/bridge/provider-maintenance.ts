@@ -5,19 +5,19 @@ import {
   type ProviderUsage,
   type ProviderUsageResult,
   type ProviderUsageWindow,
-  experimental_clampPercent as clampPercent,
-  experimental_commandOutput as commandOutput,
-  experimental_compareVersions as compareVersions,
-  experimental_formatCommand as formatCommand,
-  experimental_installationVerification as installationVerification,
-  experimental_npmGlobalInstallCommand as npmGlobalInstallCommand,
-  experimental_npmGlobalInstallSource as npmGlobalInstallSource,
-  experimental_npmLatestVersion as npmLatestVersion,
-  experimental_probeNpmGlobalPackage as probeNpmGlobalPackage,
-  experimental_readCliVersion as readCliVersion,
-  experimental_resolveExecutablePath as resolveExecutablePath,
-  experimental_versionFrom as versionFrom,
-} from "@get-bb/plugin-sdk/provider-bridge";
+  clampPercent,
+  commandOutput,
+  compareVersions,
+  formatCommand,
+  installationVerification,
+  npmGlobalInstallCommand,
+  npmGlobalInstallSource,
+  npmLatestVersion,
+  probeNpmGlobalPackage,
+  readCliVersion,
+  resolveExecutablePath,
+  versionFrom,
+} from "@get-bb/plugin/provider-bridge";
 import { z } from "zod";
 import { fetchChatGpt } from "../ai/chatgpt-fetch.js";
 import {
@@ -257,6 +257,15 @@ const codexUsageWindowSchema = z.object({
 
 const codexUsageResponseSchema = z.object({
   plan_type: z.string().nullish(),
+  spend_control: z
+    .object({
+      individual_limit: z.object({
+        remaining_percent: z.number().min(0).max(100),
+        reset_at: z.number().nullish(),
+      }),
+    })
+    .nullish()
+    .catch(null),
   rate_limit: z
     .object({
       primary_window: codexUsageWindowSchema.nullish(),
@@ -315,9 +324,19 @@ function normalizeUsage(raw: unknown, email: string | null): ProviderUsage {
       accountEmail: email,
     };
   }
+  const individual = parsed.data.spend_control?.individual_limit;
   const windows = [
     usageWindow(parsed.data.rate_limit?.primary_window, "Current session"),
     usageWindow(parsed.data.rate_limit?.secondary_window, "Weekly limit"),
+    usageWindow(
+      individual
+        ? {
+            used_percent: 100 - individual.remaining_percent,
+            reset_at: individual.reset_at,
+          }
+        : null,
+      "Individual credit limit",
+    ),
   ].filter((window): window is ProviderUsageWindow => window !== null);
   return {
     status: "ok",

@@ -1,25 +1,56 @@
 # Exact API lookup and distribution
 
+## Moving a V1 plugin to `@get-bb/plugin`
+
+The new API is a preview and still changes, so move a plugin only when the user
+asks for it. Plugins on `@get-bb/plugin-sdk` keep working as they are.
+
+You can move one entry at a time. An entry on `bb.*` or on the
+`@get-bb/plugin-sdk/next` preview works next to one on the new API.
+
+1. Start with a working build. If the plugin vendors declarations, run
+   `bb plugin migrate` first.
+2. Run `bb plugin migrate --api`. It adds `@get-bb/plugin` to `dependencies`,
+   raises `engines.bbPluginSdk`, and rewrites the component imports that only
+   changed name. It lists every other call as `file:line old → new`. Use
+   `--json` to read the list in a script.
+3. Move the RPC contract to `contract.ts` with `defineService`. Give a method
+   that other plugins or old pages call `alias: "old_name"`, so both names
+   work. Turn a read that you refreshed with a realtime signal into `state`.
+   Stored keys and tables stay as they are.
+4. Change the entry to `definePlugin` and work through the list. See
+   plugin-api.md.
+5. Run `npm install`, typecheck and test, then `bb plugin doctor` and
+   `bb plugin build`. Commit the lockfile.
+6. Install or reload. `bb plugin list` says what a plugin waits for.
+   `bb plugin graph --json` shows what each server entry provides, needs and
+   lacks; the SDK has the same in
+   `(await bb.sdk.plugins.list()).plugins[n].context`. `bb plugin graph
+   --legacy` lists preview entries that still use the whole `bb` object.
+
+Doctor, build and `bb plugin publish --check` reject a missing
+`@get-bb/plugin` dependency and a low `engines.bbPluginSdk`. They read
+imports, so check computed imports yourself.
+
 ## Looking up the exact API
 
 This skill is a guide, not the contract. For an exact signature or a symbol it
 does not cover:
 
 1. **`bb plugin types`**, run in the plugin directory (or given its path),
-   syncs that plugin's SDK surface to the running bb — no server needed. It
-   repins the exact `@get-bb/plugin-sdk` to this bb's SDK version and brings
+   syncs that plugin's packages with the running bb — no server needed. It
+   updates `@get-bb/plugin` and the exact `@get-bb/plugin-sdk` pin to what this
+   bb supports, and brings
    the declared runtime-shimmed packages' type-only devDependencies to the
    versions this bb ships, moving them out of `dependencies` when needed (run
    `npm install` after). The SDK goes in `devDependencies`, unless an entry
    imports an SDK subpath that the build bundles from the plugin's own
    install (see the host-entry dependency rule in backend-foundation.md);
    then it goes in `dependencies`, because Git installs omit dev
-   dependencies. For an older plugin that still vendors `types/*.d.ts` it
-   rewrites those declarations instead. `--check` compares declared files
-   and package pins without writing, and fails when the SDK is in the wrong
-   field. Build
-   and dev refresh vendored declarations and warn about stale package pins;
-   they do not repin installed packages or lockfiles.
+   dependencies. For an older plugin that still vendors `types/*.d.ts`,
+   run `bb plugin migrate` first. `types --check` reports pending changes
+   without writing. Build and dev warn about stale package pins; they do
+   not repin installed packages or lockfiles.
 2. **Read the bundled declarations** — the authoritative surface, with doc
    comments:
    - a plugin that depends on the npm package (every current scaffold) has

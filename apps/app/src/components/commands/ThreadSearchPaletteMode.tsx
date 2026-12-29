@@ -9,6 +9,7 @@ import {
   type ComponentPropsWithoutRef,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useAtom, useAtomValue, useStore } from "jotai";
 import { isMacKeyboardPlatform } from "@bb/domain";
 import { useIsCompactViewport } from "@bb/shared-ui/hooks/use-compact-viewport";
@@ -32,6 +33,7 @@ import {
   type ThreadArchiveFilter,
 } from "@/lib/thread-lifecycle-filter";
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
+import { startThreadOpenReads } from "@/hooks/queries/thread-queries";
 import { usePaletteRecentArchivedThreads } from "@/hooks/queries/palette-thread-queries";
 import {
   hasThreadSearchableQuery,
@@ -46,7 +48,7 @@ import { openThread } from "@/lib/split-layout/openThread";
 import { splitLayoutAtom } from "@/lib/split-layout/atoms";
 import { countPanes, findPaneByContent, MAX_PANES } from "@/lib/split-layout";
 import {
-  buildPaletteThreadSearchRows,
+  preparePaletteThreadSearch,
   type PaletteThreadSearchRow,
 } from "@/lib/command-palette/palette-thread-search";
 import { windowPaletteThreadSearchText } from "@/lib/command-palette/palette-thread-search-window";
@@ -108,6 +110,7 @@ export function ThreadSearchPaletteMode({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const navigate = useRouteNavigate();
+  const queryClient = useQueryClient();
   const store = useStore();
   const splitLayout = useAtomValue(splitLayoutAtom);
   const isCompact = useIsCompactViewport();
@@ -171,16 +174,14 @@ export function ThreadSearchPaletteMode({
     ],
     [archived.data, lifecycles, navigation.data],
   );
-  const result = useMemo(
+  const buildRows = useMemo(
     () =>
-      buildPaletteThreadSearchRows({
+      preparePaletteThreadSearch({
         lifecycles,
         now,
         projectNamesById,
         query,
         recentThreads,
-        searchResponse: threadSearch.data,
-        searchResultsAreCurrent,
         sort,
         sortDirection,
       }),
@@ -190,11 +191,13 @@ export function ThreadSearchPaletteMode({
       projectNamesById,
       query,
       recentThreads,
-      searchResultsAreCurrent,
       sort,
       sortDirection,
-      threadSearch.data,
     ],
+  );
+  const result = useMemo(
+    () => buildRows(threadSearch.data, searchResultsAreCurrent),
+    [buildRows, threadSearch.data, searchResultsAreCurrent],
   );
   const options = useMemo(() => {
     return lifecycles.flatMap((lifecycle) => {
@@ -307,6 +310,7 @@ export function ThreadSearchPaletteMode({
         inputRef.current?.focus();
         return;
       }
+      if (!isCompact) startThreadOpenReads(queryClient, row.threadId);
       runAfterClose(() => {
         const state =
           row.messageSeq === null
@@ -324,7 +328,7 @@ export function ThreadSearchPaletteMode({
         });
       });
     },
-    [isCompact, navigate, runAfterClose, store],
+    [isCompact, navigate, queryClient, runAfterClose, store],
   );
 
   const handleInputKeyDown = useCallback(
@@ -618,15 +622,30 @@ function PaletteMatchText({
     if (shouldWindowMatch || highlightRanges.length === 0) return;
     const container = ref.current;
     if (container === null) return;
-    const firstMatch = container.querySelector("mark");
-    if (firstMatch === null) return;
+    const matches = container.querySelectorAll("mark");
+    const firstMatch = matches[0];
+    if (firstMatch === undefined) return;
+    const line = firstMatch.parentElement;
+    const ellipsisWidth =
+      line !== null && line.scrollWidth > line.clientWidth
+        ? Number.parseFloat(getComputedStyle(line).fontSize)
+        : 0;
     const containerRect = container.getBoundingClientRect();
-    const matchRect = firstMatch.getBoundingClientRect();
-    if (
-      matchRect.left < containerRect.left ||
-      matchRect.right > containerRect.right
-    ) {
-      setWindowedMatchKey(matchKey);
+    for (const mark of matches) {
+      if (
+        mark !== firstMatch &&
+        (mark.parentElement !== line ||
+          mark.previousSibling?.textContent?.trim())
+      )
+        break;
+      const matchRect = mark.getBoundingClientRect();
+      if (
+        matchRect.left < containerRect.left ||
+        matchRect.right > containerRect.right - ellipsisWidth
+      ) {
+        setWindowedMatchKey(matchKey);
+        break;
+      }
     }
   }, [highlightRanges.length, matchKey, shouldWindowMatch]);
 

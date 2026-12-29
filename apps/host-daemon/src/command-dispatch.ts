@@ -252,8 +252,11 @@ async function readProviderCliInstallEvents(
     if (result.done) {
       break;
     }
-    buffer += decoder.decode(result.value, { stream: true });
-    buffer = collectProviderCliInstallEventLines(buffer, events);
+    const text = decoder.decode(result.value, { stream: true });
+    buffer += text;
+    if (text.includes("\n")) {
+      buffer = collectProviderCliInstallEventLines(buffer, events);
+    }
   }
 
   buffer += decoder.decode();
@@ -750,11 +753,12 @@ const onlineRpcHandlers: OnlineRpcHandlerMap = {
         options,
       ),
     }),
-  "host.discover_repos": (command) =>
+  "host.discover_repos": (command, _options, signal) =>
     discoverRepos({
       maxDepth: command.maxDepth,
       sinceDays: command.sinceDays,
       limit: command.limit,
+      signal,
     }),
   "provider.installation.status": async (command, options) => {
     const bridgeLaunch = await resolveRuntimeBridgeLaunch(

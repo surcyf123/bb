@@ -1,21 +1,25 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  renderSlot,
-  type PluginRpcTestHandlers,
-} from "@get-bb/plugin-sdk/testing/app";
+import { renderSlot } from "@get-bb/plugin/testing/app";
 import { TooltipProvider } from "@bb/shared-ui/tooltip";
-import { gitRpcContract } from "../rpc-contract.js";
+import { useGitRepos } from "./queries.js";
 import { ChangedFilesList, useChangedFileActions } from "./changed-files.js";
 import type { WorkspaceChangedFilesSection } from "./workspace-change-summary.js";
 import type { WorkspaceFileStatus } from "../contract.js";
+import {
+  gitService,
+  threadContext,
+  type GitHandlers,
+} from "./test-thread-context.js";
 
 afterEach(cleanup);
 
 function Harness({ environmentId }: { environmentId: string }) {
   const actions = useChangedFileActions(environmentId);
+  const repos = useGitRepos(environmentId);
+  if (!repos) return null;
   const files: WorkspaceFileStatus[] = [
     {
       path: "frontend/src/Old.vue",
@@ -64,7 +68,7 @@ function Harness({ environmentId }: { environmentId: string }) {
 
 describe("useChangedFileActions in a git subdirectory", () => {
   it("opens files using workspace-relative, host, or diff targets", async () => {
-    const rpc: Partial<PluginRpcTestHandlers<typeof gitRpcContract>> = {
+    const rpc: GitHandlers = {
       repos: () => ({
         repos: [{ label: "", rootPath: "/code/app", source: "main" }],
       }),
@@ -73,27 +77,16 @@ describe("useChangedFileActions in a git subdirectory", () => {
       { component: () => <Harness environmentId="env-changed-sub" /> },
       {},
       {
-        rpc: rpc as PluginRpcTestHandlers<typeof gitRpcContract>,
-        experimental_rpcContract: gitRpcContract,
+        services: [gitService(rpc)],
         pluginId: "bb--git",
-        sdk: {
-          environments: {
-            get: async () => ({
-              path: "/code/app/frontend",
-              hostId: "host-1",
-            }),
-          },
-        } as never,
+        appContext: threadContext(
+          {},
+          { path: "/code/app/frontend", hostId: "host-1" },
+        ),
       },
     );
 
-    await waitFor(() =>
-      expect(rendered.rpcCalls.some((call) => call.method === "repos")).toBe(
-        true,
-      ),
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: /New\.vue/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /New\.vue/ }));
     fireEvent.click(screen.getByRole("button", { name: /api\.py/ }));
     fireEvent.click(screen.getByRole("button", { name: /Old\.vue/ }));
     fireEvent.click(screen.getByRole("button", { name: /old\.py/ }));

@@ -9,11 +9,12 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from "react";
-import { Provider } from "jotai";
+import { createStore, Provider } from "jotai";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   defaultAppSettings,
   type Environment,
+  type Host,
   PERSONAL_PROJECT_ID,
   type ThreadListEntry,
   type ThreadSessionOption,
@@ -61,6 +62,7 @@ import {
   useRootComposeReuseEnvironment,
   useSetRootComposeProjectId,
 } from "@/lib/root-compose-selection";
+import { openNewThread } from "@/lib/split-layout/openNewThread";
 import { getPromptDraftAccessor } from "@/hooks/usePromptDraftStorage";
 import {
   makeEnvironment,
@@ -69,6 +71,7 @@ import {
 import { createDeferredPromise } from "@bb/test-helpers";
 import type { PromptDraftAttachment } from "@bb/client-core";
 import { makeProjectWithThreadsResponse } from "@/test/fixtures/projects";
+import { makeThreadResponse } from "@/test/fixtures/thread-responses";
 import { RootComposeView } from "@/views/RootComposeView";
 import { DefaultPaneContextProvider } from "@/views/thread-detail/PaneContext";
 import { ROOT_COMPOSE_FIXED_PANEL_STATE_ID } from "@/views/RootComposePanelTabContent";
@@ -223,6 +226,7 @@ vi.mock("@/hooks/queries/plugin-settings-queries", () => ({
 vi.mock("@/lib/sdk", () => ({
   sdk: {
     environments: { get: vi.fn() },
+    threads: { spawn: vi.fn() },
     projects: { attachments: { copy: mocks.copyAttachments } },
     system: {
       experimental_recordTelemetryEvent: vi
@@ -312,7 +316,7 @@ vi.mock("@/hooks/queries/host-queries", () => ({
   useHosts: () => ({
     data: [
       { id: "host_1", name: "Machine" },
-      { id: "host_2", name: "Other machine" },
+      { id: "host_2", name: "Other machine", status: "connected" },
     ],
   }),
   selectHosts: <T,>(hosts: T[] | undefined) => hosts ?? [],
@@ -826,7 +830,10 @@ describe("PluginNewThreadComposer seeding", () => {
     vi.restoreAllMocks();
   });
 
-  function newThreadElement(projectId: string) {
+  function newThreadElement(
+    projectId: string,
+    onRequestMachineSetup?: (host: Host) => void,
+  ) {
     return (
       <Provider>
         <MemoryRouter>
@@ -838,7 +845,10 @@ describe("PluginNewThreadComposer seeding", () => {
             onSubmit={() => undefined}
           >
             {(composer) =>
-              composer.renderPromptBox({ mentionMenuPlacement: "bottom" })
+              composer.renderPromptBox({
+                mentionMenuPlacement: "bottom",
+                onRequestMachineSetup,
+              })
             }
           </NewThreadComposer>
         </MemoryRouter>
@@ -979,7 +989,8 @@ describe("PluginNewThreadComposer seeding", () => {
   });
 
   it("selects an unconfigured host immediately and blocks submission", async () => {
-    render(newThreadElement("proj_2"));
+    const onRequestMachineSetup = vi.fn();
+    render(newThreadElement("proj_2", onRequestMachineSetup));
     await act(async () => {
       latestPromptBoxProps().modeConfig.environment.onSelectHost("host_2");
     });
@@ -990,6 +1001,17 @@ describe("PluginNewThreadComposer seeding", () => {
       latestPromptBoxProps().modeConfig.environment.selectedProviderHostId,
     ).toBe("host_2");
     expect(latestPromptBoxProps().disabled).toBe(true);
+    fireEvent.click(
+      screen.getByRole("button", { name: /No checkout.*Set up/u }),
+    );
+    expect(onRequestMachineSetup).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "host_2" }),
+    );
+
+    await act(async () => {
+      latestPromptBoxProps().modeConfig.environment.onSelectHost("host_1");
+    });
+    expect(screen.queryByRole("button", { name: /No checkout/u })).toBeNull();
   });
 
   it.each(["host_deleted", "host_2"])(
@@ -1956,6 +1978,75 @@ describe("PluginNewThreadComposer seeding", () => {
     });
   });
 
+  it.each([false, true])(
+    "opens the project's worktree while another project's reuse lookup is pending (via thread: %s)",
+    async (viaThread) => {
+      const lookup = createDeferredPromise<Environment>();
+      vi.mocked(sdk.environments.get).mockReturnValue(lookup.promise);
+      const store = createStore();
+      const router = createMemoryRouter([
+        { path: "/", element: <PanedRootComposeView /> },
+        { path: "/threads/:id", element: null },
+      ]);
+      const open = (projectId: string, environmentId?: string) =>
+        openNewThread({
+          store,
+          navigate: router.navigate,
+          isCompact: false,
+          projectId,
+          environmentId,
+        });
+      open("proj_2");
+      render(
+        <Provider store={store}>
+          <RouterProvider router={router} />
+        </Provider>,
+      );
+      act(() => {
+        latestPromptBoxProps().modeConfig.environment.onSelectProvider(
+          MANAGED_WORKTREE_SUGAR_PROVIDER,
+          "host_1",
+        );
+      });
+      await act(async () => open("proj_1", "env_existing"));
+      expect(latestPromptBoxProps().modeConfig.environment.value).toBe(
+        encodeReuseValue("env_existing"),
+      );
+      expect(sdk.environments.get).toHaveBeenCalled();
+      if (viaThread) {
+        await act(async () => router.navigate("/threads/other"));
+      }
+      vi.mocked(sdk.environments.get).mockClear();
+      mocks.promptBoxProps.length = 0;
+
+      await act(async () => open("proj_2"));
+      expect(
+        latestPromptBoxProps().pluginComposerHost.getSelection(),
+      ).toMatchObject({
+        projectId: "proj_2",
+        environment: {
+          type: "provider",
+          environmentProviderId: "git-worktree",
+        },
+      });
+      await act(async () =>
+        lookup.resolve(
+          makeEnvironment({
+            id: "env_existing",
+            projectId: "proj_1",
+            hostId: "host_1",
+          }),
+        ),
+      );
+      expect(sdk.environments.get).not.toHaveBeenCalled();
+      for (const props of mocks.promptBoxProps) {
+        expect(props.modeConfig.environment.value).toBe(
+          "provider:git-worktree",
+        );
+      }
+    },
+  );
+
   it("reuses an explicitly targeted environment without sidebar threads", async () => {
     vi.mocked(sdk.environments.get).mockResolvedValue(
       makeEnvironment({
@@ -2257,6 +2348,10 @@ describe("PluginNewThreadComposer seeding", () => {
         "bb.root-compose.project-id",
         remoteProjectId,
       );
+      window.localStorage.setItem(
+        "bb.root-compose.reuse-environment",
+        encodeReuseValue("env_other_tab"),
+      );
       mountRoot();
       await waitFor(() => {
         expect(latestPromptBoxProps().project.value).toBe(
@@ -2265,6 +2360,7 @@ describe("PluginNewThreadComposer seeding", () => {
             : inheritedProjectId,
         );
       });
+      expect(sdk.environments.get).not.toHaveBeenCalled();
       expect(window.sessionStorage.getItem("bb.root-compose.project-id")).toBe(
         inheritedProjectId,
       );
@@ -2535,6 +2631,101 @@ describe("PluginNewThreadComposer seeding", () => {
       expect(latestPromptBoxProps().isSubmitting).toBe(false);
     });
     expect(promptBoxText()).toBe("review every PR for slop\n\nnext thread");
+  });
+
+  it.each([false, true])(
+    "keeps uploads with the root draft when opening another project (via thread: %s)",
+    async (viaThread) => {
+      const upload = createDeferredPromise<PromptDraftAttachment>();
+      mocks.uploadAttachment.mockReturnValueOnce(upload.promise);
+      const spawn = vi.mocked(sdk.threads.spawn).mockReset();
+      spawn.mockResolvedValue(makeThreadResponse({ projectId: "proj_2" }));
+      const store = createStore();
+      const router = createMemoryRouter([
+        { path: "/", element: <PanedRootComposeView /> },
+        { path: "/threads/:id", element: null },
+      ]);
+      const open = (projectId: string) =>
+        openNewThread({
+          store,
+          navigate: router.navigate,
+          isCompact: false,
+          projectId,
+        });
+      open("proj_1");
+      render(
+        <Provider store={store}>
+          <RouterProvider router={router} />
+        </Provider>,
+      );
+      const file = new File(["notes"], "notes.txt");
+      act(() => {
+        typeInPromptBox("Review this");
+        void latestPromptBoxProps().attachments.onAttachFiles([file]);
+      });
+      expect(mocks.uploadAttachment).toHaveBeenCalledWith({
+        projectId: "proj_1",
+        file,
+      });
+      if (viaThread) await act(async () => router.navigate("/threads/other"));
+      await act(async () => open("proj_2"));
+      const pending = latestPromptBoxProps();
+      expect(pending.project.value).toBe("proj_2");
+      await submit();
+
+      const attachment: PromptDraftAttachment = {
+        type: "localFile",
+        name: file.name,
+        path: ".bb/attachments/notes.txt",
+        sizeBytes: file.size,
+        sourceProjectId: "proj_1",
+      };
+      await act(async () => upload.resolve(attachment));
+      expect(spawn).not.toHaveBeenCalled();
+      expect(pending.attachments.pendingUploads).toMatchObject([{ file }]);
+      expect(pending.disabledReason).toBe("Uploading attachments...");
+      expect(latestPromptBoxProps().disabled).toBe(false);
+      await submit();
+      expect(spawn).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          projectId: "proj_2",
+          input: [
+            { type: "text", text: "Review this", mentions: [] },
+            attachment,
+          ],
+        }),
+      );
+      expect(promptBoxDraft().getCurrent().attachments).toEqual([]);
+    },
+  );
+
+  it("blocks an immediate submit and releases unattempted files after the first failure", async () => {
+    const onSubmit = vi.fn();
+    renderComposer(STORED_REQUEST, onSubmit, "upload-stop");
+    await waitFor(() => expect(latestPromptBoxProps().disabled).toBe(false));
+    const first: PromptDraftAttachment = {
+      type: "localFile",
+      path: "first.txt",
+      name: "first.txt",
+      sizeBytes: 1,
+    };
+    mocks.uploadAttachment
+      .mockResolvedValueOnce(first)
+      .mockRejectedValueOnce(new Error("upload refused"));
+    await act(async () => {
+      const pending = latestPromptBoxProps().attachments.onAttachFiles(
+        ["first.txt", "broken.txt", "skipped.txt"].map(
+          (name) => new File(["a"], name),
+        ),
+      );
+      pressSubmit();
+      expect(await pending).toEqual([first]);
+    });
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(mocks.uploadAttachment).toHaveBeenCalledTimes(2);
+    expect(latestPromptBoxProps().attachments.pendingUploads).toEqual([]);
+    expect(latestPromptBoxProps().attachments.error).toBe("upload refused");
+    expect(promptBoxDraft().getCurrent().attachments).toEqual([first]);
   });
 
   it("accepts overlapping uploads and stays busy until every batch settles", async () => {

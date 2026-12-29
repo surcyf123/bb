@@ -1,8 +1,12 @@
-import type { PluginThreadEventPayloads } from "@get-bb/plugin-sdk";
+import type {
+  BbPluginApi,
+  PluginThreadEventPayloads,
+} from "@get-bb/plugin-sdk";
 import {
   createFakePluginHost,
   makeThreadResponse,
-} from "@get-bb/plugin-sdk/testing";
+  startPlugin,
+} from "@get-bb/plugin/testing";
 import { EnvHttpProxyAgent } from "undici";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -14,7 +18,13 @@ import {
   parseStoredNotificationLevel,
   type NotificationLevel,
 } from "./preferences.js";
-import { createPushNotificationsPlugin } from "./server.js";
+import {
+  createPushNotificationsApply,
+  inject,
+  provides,
+  settings,
+} from "./server.js";
+import { definePlugin } from "@get-bb/plugin/server";
 import type {
   ExpoAlertPushMessage,
   ExpoPushMessage,
@@ -24,6 +34,22 @@ import type {
 type ThreadResponse = PluginThreadEventPayloads["thread.idle"]["thread"];
 type PendingInteraction =
   PluginThreadEventPayloads["interaction.pending"]["interaction"];
+
+function createPushNotificationsPlugin(
+  options: Parameters<typeof createPushNotificationsApply>[0],
+) {
+  return async (bb: BbPluginApi) => {
+    await startPlugin(
+      definePlugin({
+        inject,
+        provides,
+        settings,
+        apply: createPushNotificationsApply(options),
+      }),
+      { bb },
+    );
+  };
+}
 
 const COALESCE_MS = 10;
 const HANDOFF_MS = 200;
@@ -1018,6 +1044,48 @@ describe("push sender", () => {
     }
   });
 
+  it("cancels a pending receipt request on reload without losing the ticket", async () => {
+    const expo = createFakeExpo();
+    let now = 1_000;
+    let pending: AbortSignal | undefined;
+    const host = await setup({
+      now: () => now,
+      fetch: async (url, init) => {
+        if (!url.endsWith("/getReceipts")) return expo.fetch(url, init);
+        pending = init.signal;
+        if (!pending) throw new Error("Missing schedule signal");
+        await new Promise<void>((resolve) =>
+          pending?.addEventListener("abort", () => resolve(), { once: true }),
+        );
+        throw new Error("aborted");
+      },
+    });
+    await host.addSubscription();
+    const thread = host.setThread({ status: "error" });
+    await host.harness.behavior.emitThreadEvent("thread.failed", {
+      thread,
+      error: "Provider failed",
+    });
+    await vi.waitFor(async () =>
+      expect(await host.bb.storage.kv.list("expo-receipt:")).toHaveLength(1),
+    );
+    now += EXPO_RECEIPT_DELAY_MS;
+    const check = host.harness.behavior.runSchedule("expo-receipts");
+    await vi.waitFor(() => expect(pending?.aborted).toBe(false));
+    const reloaded = await host.harness.lifecycle.reload(
+      createPushNotificationsPlugin({ fetch: expo.fetch, now: () => now }),
+    );
+    try {
+      expect(pending?.aborted).toBe(true);
+      await check;
+      expect(await reloaded.bb.storage.kv.list("expo-receipt:")).toHaveLength(
+        1,
+      );
+    } finally {
+      await reloaded.harness.lifecycle.dispose();
+    }
+  });
+
   it("keeps tickets whose receipts are not ready and drops them after a day", async () => {
     let now = 1_000;
     const host = await setup({ now: () => now });
@@ -1733,6 +1801,33 @@ describe("sending notifications", () => {
 });
 
 describe("thread notification levels", () => {
+  it("answers keyed reads and tells every client which threads changed", async () => {
+    const host = await setup();
+    try {
+      const parent = host.setThread({ id: "parent" });
+      const child = host.setThread({
+        id: "child",
+        parentThreadId: parent.id,
+      });
+      await host.setLevel(parent.id, "muted");
+      await expect(
+        host.harness.behavior.callRpc("threadNotifications.keyed", {
+          keys: [child.id],
+        }),
+      ).resolves.toEqual({
+        child: {
+          own: "inherit",
+          ancestorCap: { level: "muted", threadId: "parent" },
+        },
+      });
+      expect(host.harness.experimental_rpcInvalidations.flat()).toEqual(
+        expect.arrayContaining(["thread:parent", "thread:child"]),
+      );
+    } finally {
+      await host.cleanup();
+    }
+  });
+
   it.each([
     {
       name: "unset worker under an unset parent gets the child default",

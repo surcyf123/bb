@@ -12,6 +12,7 @@ export interface LoadedTimelineState {
   latestWindowEndSequence: number | null;
   olderCursor: NullableTimelinePaginationCursor;
   rows: TimelineRow[];
+  scrollbackRowIds: ReadonlySet<string>;
   surfaceKey: string;
 }
 
@@ -104,6 +105,7 @@ export function buildLoadedTimelineState({
     latestWindowEndSequence,
     olderCursor,
     rows: latestRows,
+    scrollbackRowIds: new Set(),
     surfaceKey,
   };
 }
@@ -150,22 +152,27 @@ function timelineRowIdentitySignature(row: TimelineRow): string {
   ].join("\u001f");
 }
 
+const equivalentRowCopies = new WeakMap<TimelineRow, WeakSet<TimelineRow>>();
+
 function preserveTimelineRowIdentity({
   nextRows,
   previousRowsById,
 }: PreserveTimelineRowIdentityArgs): TimelineRow[] {
   return nextRows.map((row) => {
     const previous = previousRowsById.get(row.id);
-    if (previous === row) return row;
+    if (previous === undefined || previous === row) return row;
+    const copies = equivalentRowCopies.get(previous);
+    if (copies?.has(row)) return previous;
     if (
-      previous &&
-      timelineRowIdentitySignature(previous) ===
-        timelineRowIdentitySignature(row) &&
-      JSON.stringify(previous) === JSON.stringify(row)
+      timelineRowIdentitySignature(previous) !==
+        timelineRowIdentitySignature(row) ||
+      JSON.stringify(previous) !== JSON.stringify(row)
     ) {
-      return previous;
+      return row;
     }
-    return row;
+    if (copies) copies.add(row);
+    else equivalentRowCopies.set(previous, new WeakSet([row]));
+    return previous;
   });
 }
 
@@ -265,6 +272,30 @@ export function prependOlderTimelineRows({
     );
   }
   return rows;
+}
+
+interface PrependLoadedTimelinePageArgs {
+  current: LoadedTimelineState;
+  olderCursor: NullableTimelinePaginationCursor;
+  olderRows: readonly TimelineRow[];
+}
+
+export function prependLoadedTimelinePage({
+  current,
+  olderCursor,
+  olderRows,
+}: PrependLoadedTimelinePageArgs): LoadedTimelineState {
+  const loadedIds = new Set(current.rows.map((row) => row.id));
+  const scrollbackRowIds = new Set(current.scrollbackRowIds);
+  for (const row of olderRows) {
+    if (!loadedIds.has(row.id)) scrollbackRowIds.add(row.id);
+  }
+  return {
+    ...current,
+    olderCursor,
+    rows: prependOlderTimelineRows({ loadedRows: current.rows, olderRows }),
+    scrollbackRowIds,
+  };
 }
 
 function mergeRetainedTimelineRows({
@@ -424,13 +455,31 @@ function loadedTimelineStateFromLatest(
   latestTimeline: ThreadTimelineResponse,
   surfaceKey: string,
 ): LoadedTimelineState {
-  return {
+  return buildLoadedTimelineState({
     historySnapshot: latestTimeline.timelinePage.historySnapshot,
     latestWindowEndSequence: latestTimeline.maxSeq,
     olderCursor: latestTimeline.timelinePage.olderCursor,
-    rows: latestTimeline.rows,
+    latestRows: latestTimeline.rows,
     surfaceKey,
-  };
+  });
+}
+
+function retainScrollbackRowIds(
+  current: ReadonlySet<string>,
+  latestRows: readonly TimelineRow[],
+  merge: TimelineRowsMergeResult,
+): ReadonlySet<string> {
+  if (
+    current.size === 0 ||
+    (!merge.droppedLoadedRows && !latestRows.some((row) => current.has(row.id)))
+  ) {
+    return current;
+  }
+  const retained = new Set(current);
+  for (const row of latestRows) retained.delete(row.id);
+  return merge.droppedLoadedRows
+    ? new Set(merge.rows.flatMap(({ id }) => (retained.has(id) ? [id] : [])))
+    : retained;
 }
 
 export function mergeLoadedTimelineWithLatest({
@@ -473,6 +522,11 @@ export function mergeLoadedTimelineWithLatest({
           latestTimeline.timelinePage.olderCursor,
         ),
     rows: latestMerge.rows,
+    scrollbackRowIds: retainScrollbackRowIds(
+      current.scrollbackRowIds,
+      latestRows,
+      latestMerge,
+    ),
   };
 }
 
@@ -489,11 +543,14 @@ export function releaseLoadedRowsAboveLatestWindow({
   latestTimeline,
   surfaceKey,
 }: ReleaseLoadedRowsAboveLatestWindowArgs): LoadedTimelineState {
+  const liveBacklog =
+    current.rows.length -
+    current.scrollbackRowIds.size -
+    latestTimeline.rows.length;
   if (
     current.surfaceKey !== surfaceKey ||
     current.latestWindowEndSequence !== latestTimeline.maxSeq ||
-    current.rows.length - latestTimeline.rows.length <=
-      MAX_LOADED_ROWS_ABOVE_LATEST_WINDOW
+    liveBacklog <= MAX_LOADED_ROWS_ABOVE_LATEST_WINDOW
   ) {
     return current;
   }

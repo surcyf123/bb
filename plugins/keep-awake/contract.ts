@@ -1,9 +1,13 @@
-import { defineRpcContract } from "@get-bb/plugin-sdk";
-import { z } from "zod";
+import { defineService, method } from "@get-bb/plugin";
+import * as v from "valibot";
 
-export const keepAwakeHostContract = defineRpcContract({
-  setEnabled: {
-    input: z.object({ enabled: z.boolean() }).strict(),
-    output: z.object({ enabled: z.boolean(), supported: z.boolean() }).strict(),
+export const Machine = defineService(
+  "keep-awake/machine",
+  {
+    setEnabled: method({
+      input: v.strictObject({ enabled: v.boolean() }),
+      output: v.strictObject({ enabled: v.boolean(), supported: v.boolean() }),
+    }),
   },
-});
+  { on: "host" },
+);

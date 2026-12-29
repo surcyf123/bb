@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { readTag } from "../../internal/read-tags.js";
 import { memo, useState } from "react";
 import {
   act,
@@ -31,6 +32,60 @@ import { renderSlot } from "../app.js";
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+});
+
+it("tracks RPC refresh scopes without scanning the cache on unrelated updates", () => {
+  vi.useFakeTimers();
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: { queryKeyHashFn: (key) => "custom:" + JSON.stringify(key) },
+    },
+  });
+  const cache = queryClient.getQueryCache();
+  const hooks = createRpcQueryHooks(() => ({
+    pluginId: "demo",
+    queryClient,
+    call: vi.fn(),
+    subscribe: vi.fn(),
+  }));
+  const read = { pluginId: "demo", method: "items", input: { keys: ["a"] } };
+  const view = renderHook(() => [
+    hooks.experimental_useRpcRefresh(read).isRefreshing,
+    hooks.experimental_useRpcRefresh({ ...read, keyed: true }).isRefreshing,
+    hooks.experimental_useRpcRefresh().isRefreshing,
+  ]);
+  const scans = vi.spyOn(cache, "findAll");
+  function update(
+    pluginId: string,
+    input: object,
+    fetchStatus: "fetching" | "idle",
+  ) {
+    act(() => {
+      const queryKey = ["plugin-rpc", pluginId, read.method, input];
+      cache
+        .build(queryClient, queryClient.defaultQueryOptions({ queryKey }))
+        .setState({ fetchStatus });
+      vi.advanceTimersByTime(1);
+    });
+  }
+  update("other", read.input, "fetching");
+  expect(view.result.current).toEqual([false, false, false]);
+  expect(scans).not.toHaveBeenCalled();
+
+  update("demo", { keys: ["b"] }, "fetching");
+  expect(view.result.current).toEqual([false, false, true]);
+  scans.mockClear();
+  update("demo", { keyed: true }, "fetching");
+  expect(view.result.current).toEqual([false, true, true]);
+  update("demo", read.input, "fetching");
+  expect(view.result.current).toEqual([true, true, true]);
+  update("demo", { keyed: true }, "idle");
+  expect(view.result.current).toEqual([true, true, true]);
+  update("demo", read.input, "idle");
+  expect(view.result.current).toEqual([false, false, true]);
+  expect(scans.mock.calls.some(([filter]) => filter?.exact)).toBe(false);
+  update("demo", { keys: ["b"] }, "idle");
+  expect(view.result.current).toEqual([false, false, false]);
 });
 
 it("updates selected load state without rendering unchanged rows again", async () => {
@@ -329,6 +384,63 @@ it(
     }
   },
 );
+it("targets ordinary and keyed V1 hooks by the same exact identity as a state watch", async () => {
+  const queryClient = new QueryClient();
+  const contract = defineRpcContract({
+    rows: {
+      input: z.object({ keys: z.array(z.string()) }),
+      output: z.record(z.string(), z.number()),
+      keyTags: () => ["shared"],
+    },
+    value: { input: z.string(), output: z.string(), tags: () => ["shared"] },
+  });
+  const call = vi.fn(async (_id: string, method: string, input: unknown) => {
+    if (method === "value") return input;
+    return Object.fromEntries(
+      (input as { keys: string[] }).keys.map((k) => [k, 1]),
+    );
+  });
+  const host = {
+    queryClient,
+    pluginId: "owner",
+    subscribe: () => () => {},
+    call,
+  };
+  const hooks = createRpcQueryHooks(() => host);
+  const observer = renderHook(() => [
+    hooks.experimental_useRpcQuery({ contract, method: "value", input: "x" })
+      .data,
+    hooks.experimental_useRpcQuery({ contract, method: "value", input: "y" })
+      .data,
+    hooks.experimental_useRpcKeyedQuery({
+      contract,
+      method: "rows",
+      keys: ["a", "b"],
+    }).data,
+  ]);
+  try {
+    await waitFor(() =>
+      expect(observer.result.current).toEqual(["x", "y", { a: 1, b: 1 }]),
+    );
+    call.mockClear();
+    await act(() =>
+      invalidateTags(queryClient, pluginTagScope("owner"), [
+        readTag("value", "x"),
+        readTag("rows", "b"),
+      ]),
+    );
+    expect(call.mock.calls.map(([, method, input]) => [method, input])).toEqual(
+      [
+        ["value", "x"],
+        ["rows", { keys: ["b"] }],
+      ],
+    );
+  } finally {
+    observer.unmount();
+    queryClient.clear();
+  }
+});
+
 it("retains plain and keyed watched reads until their consumers disable them", async () => {
   const client = new QueryClient();
   const releases: ReturnType<typeof vi.fn>[] = [];

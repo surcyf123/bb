@@ -4,7 +4,7 @@ import { join } from "node:path";
 import pino from "pino";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createMigratedConnection } from "@bb/db/testing";
-import { createAiServiceRegistry } from "../../../src/services/ai/ai-service-registry.js";
+import { createAiServices } from "../../../src/services/ai/ai-services.js";
 import {
   createPluginService,
   type PluginService,
@@ -89,7 +89,7 @@ describe("plugin load that fails after the factory ran", () => {
     };
     globalThis.__failedLoadProbe = probe;
     service = createPluginService({
-      aiServices: createAiServiceRegistry(),
+      aiServices: createAiServices({ changed: () => {} }),
       telemetry: createNoopTelemetryService(),
       db: createMigratedConnection(),
       hub: {
@@ -171,6 +171,30 @@ describe("plugin load that fails after the factory ran", () => {
     expect(probe.generation).toBe(1);
     expect(probe.disposed).toEqual(disposedInLifoOrder(1));
     await expectNoTicksAfterStop();
+  });
+
+  it("keeps a legacy factory live when an unsupported Context generation replaces it", async () => {
+    await writePlugin(false);
+    expect(await service.installPath(root)).toMatchObject({
+      status: "running",
+    });
+    await writeFile(
+      join(root, "server.ts"),
+      `
+      export default {
+        apiVersion: "context-preview.999",
+        apply() { globalThis.__failedLoadProbe.generation++ }
+      }
+    `,
+    );
+    expect(await service.reload("failedload")).toMatchObject({ ok: false });
+    expect(probe.generation).toBe(1);
+    expect(
+      await service.runCliCommand("failedload", ["generation"], {}),
+    ).toMatchObject({ stdout: "1" });
+    expect(probe.disposed).toEqual([]);
+    await expectNoTicksAfterStop();
+    expect(probe.disposed).toEqual(disposedInLifoOrder(1));
   });
 
   it("runs a failed reload's dispose hooks and keeps the previous instance serving until its own disposal", async () => {

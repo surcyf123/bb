@@ -1,19 +1,15 @@
-import { experimental_BbHttpError, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { HttpError, type ServerContext } from "@get-bb/plugin/server";
+import type { Client, Threads } from "@get-bb/plugin";
+import { ProviderRetry } from "bb-plugin-provider-retry/contract";
 import { z } from "zod";
 
 export const RETRY_DECISION_WAIT_MS = 60_000;
 
-const PROVIDER_RETRY_PLUGIN_ID = "provider-retry";
-const PROVIDER_RETRY_DECISION_METHOD = "decision.get";
-
-type Sdk = BbPluginApi["sdk"];
+type ThreadsClient = Client<typeof Threads>;
 export type RetryHandoffApi = {
-  sdk: {
-    threads: Pick<Sdk["threads"], "get"> & {
-      queue: Pick<Sdk["threads"]["queue"], "list">;
-      events: Pick<Sdk["threads"]["events"], "list">;
-    };
-    plugins: Pick<Sdk["plugins"], "experimental_discoverRpc" | "callRpc">;
+  threads: Pick<ThreadsClient, "get"> & {
+    queue: Pick<ThreadsClient["queue"], "list">;
+    events: Pick<ThreadsClient["events"], "list">;
   };
 };
 
@@ -29,41 +25,51 @@ const turnRequestSchema = z
   })
   .passthrough();
 
-const providerRetryDecisionSchema = z
-  .object({ requestId: z.string() })
-  .passthrough()
-  .nullable();
-
 function isThreadGoneError(error: unknown): boolean {
-  return error instanceof experimental_BbHttpError && error.status === 404;
+  return error instanceof HttpError && error.status === 404;
 }
 
-async function readProviderRetryDecision(
-  bb: RetryHandoffApi,
+export type ReadDecision = (
   threadId: string,
-): Promise<{ requestId: string } | null | "absent"> {
-  const sources = await bb.sdk.plugins.experimental_discoverRpc({
-    pluginId: PROVIDER_RETRY_PLUGIN_ID,
-    method: PROVIDER_RETRY_DECISION_METHOD,
+) => Promise<{ requestId: string } | null | "absent">;
+
+export function followRetryDecisions(
+  ctx: Pick<
+    ServerContext<readonly [], readonly [], [typeof ProviderRetry]>,
+    "inject"
+  >,
+): ReadDecision {
+  let read: ReadDecision = async () => "absent";
+  ctx.inject([ProviderRetry], ({ providerRetry }) => {
+    read = async (threadId) => {
+      const signal = AbortSignal.timeout(5_000);
+      try {
+        return await providerRetry.decision(threadId, { signal });
+      } catch (error) {
+        if (!signal.aborted) throw error;
+        throw new Error("Provider retry decision timed out");
+      }
+    };
+    return () => {
+      read = async () => "absent";
+    };
   });
-  if (sources.length === 0) return "absent";
-  return bb.sdk.plugins.callRpc({
-    pluginId: PROVIDER_RETRY_PLUGIN_ID,
-    method: PROVIDER_RETRY_DECISION_METHOD,
-    input: { threadId },
-    outputSchema: providerRetryDecisionSchema,
-    signal: AbortSignal.timeout(5_000),
-  });
+  return (threadId) => read(threadId);
 }
 
 export async function readRetryHandoff(
   bb: RetryHandoffApi,
-  args: { threadId: string; failedAt: number; now: number },
+  args: {
+    threadId: string;
+    failedAt: number;
+    now: number;
+    readDecision: ReadDecision;
+  },
 ): Promise<RetryHandoff> {
   const { threadId } = args;
   let thread;
   try {
-    thread = await bb.sdk.threads.get({ threadId });
+    thread = await bb.threads.get(threadId);
   } catch (error) {
     if (isThreadGoneError(error)) return { kind: "re-run" };
     throw error;
@@ -71,8 +77,8 @@ export async function readRetryHandoff(
   if (thread.archivedAt !== null || thread.deletedAt !== null) {
     return { kind: "re-run" };
   }
-  const decision = await readProviderRetryDecision(bb, threadId);
-  const queued = (await bb.sdk.threads.queue.list({ threadId })).find(
+  const decision = await args.readDecision(threadId);
+  const queued = (await bb.threads.queue.list({ threadId })).find(
     (row) => row.payload.kind === "retry",
   );
   if (queued?.payload.kind === "retry") {
@@ -81,8 +87,7 @@ export async function readRetryHandoff(
       reason: `a retry (${queued.payload.reason}) is queued in thread ${threadId}`,
     };
   }
-  const [latest] = await bb.sdk.threads.events.list({
-    threadId,
+  const [latest] = await bb.threads.events.list(threadId, {
     types: ["client/turn/requested"],
     order: "desc",
     limit: "1",

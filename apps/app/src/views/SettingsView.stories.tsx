@@ -12,6 +12,7 @@ import {
   type ExperimentUpdates,
   defaultAppSettings,
   type AppSettings,
+  type PluginThemeMeta,
 } from "@bb/domain";
 import type {
   WorkspaceOpenTarget,
@@ -43,14 +44,16 @@ import {
   SETTINGS_MACHINE_ROUTE_PATH,
   SETTINGS_PROJECT_ROUTE_PATH,
 } from "@/lib/route-paths";
+import { AppearanceSettingsSection } from "@/components/settings/sections/appearance";
+import { ExperimentsSettingsSection } from "@/components/settings/sections/experiments";
 import {
-  AppearanceSettingsSection,
-  PrivacySettingsSection,
-  ExperimentsSettingsSection,
-  GeneralSettingsSection,
   LocalOpenTargetSettingsSection,
   type LocalOpenTargetSettingsSectionProps,
-} from "./SettingsView";
+} from "@/components/settings/sections/files";
+import {
+  GeneralSettingsSection,
+  PrivacySettingsSection,
+} from "@/components/settings/sections/general";
 import { MachineSettingsView } from "./MachineSettingsView";
 import { ProjectDetailSettingsView } from "./ProjectDetailSettingsView";
 import { ProvidersSettingsSection } from "@/components/settings/ProvidersSettingsSection";
@@ -112,6 +115,16 @@ const connectedTargets: WorkspaceOpenTarget[] = [
   terminalTarget,
   defaultAppTarget,
 ];
+
+const themePackPalettes: PluginThemeMeta[] = Array.from(
+  { length: 180 },
+  (_, index) => ({
+    id: `plugin:theme-pack:palette-${index + 1}`,
+    pluginId: "theme-pack",
+    name: `Palette ${index + 1}`,
+    description: null,
+  }),
+);
 
 function useSettingsStoryState() {
   const [themePreference, setThemePreference] =
@@ -274,7 +287,7 @@ function AppearanceSettingsStory() {
       appearance={state.appearance}
       appearanceDisabled={false}
       customThemes={["Monochrome Lab", "Low Contrast"]}
-      pluginThemes={[]}
+      pluginThemes={themePackPalettes}
       faviconColor={state.appearance.faviconColor}
       onAppearanceThemeChange={(themeId) =>
         state.setAppearance((current) => ({ ...current, themeId }))

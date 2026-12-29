@@ -1,30 +1,43 @@
 import {
-  experimental_normalizeHostPath as normalizeHostPath,
-  experimental_resolveHostPath as resolvePath,
-  experimental_joinHostPath as joinPath,
-  experimental_getHostPathDirname as getHostPathDirname,
-  experimental_getRelativeHostPath as getRelativeHostPath,
-  experimental_sliceUtf16Head as sliceUtf16Head,
-} from "@get-bb/plugin-sdk";
+  Cli,
+  Environments,
+  Files,
+  Hosts,
+  Http,
+  Mentions,
+  Projects,
+  Storage,
+  System,
+  Threads,
+  type Client,
+  type Implementation,
+} from "@get-bb/plugin";
+import {
+  CliError,
+  Refusal,
+  cliCommand,
+  defineCli,
+  definePlugin,
+  getHostPathDirname,
+  getRelativeHostPath,
+  joinHostPath as joinPath,
+  normalizeHostPath,
+  resolveHostPath as resolvePath,
+  sliceUtf16Head,
+  type CliContext,
+  type ServerContext,
+} from "@get-bb/plugin/server";
 import { proposalSchema, type Proposal } from "./proposals.js";
 import os from "node:os";
 import path from "node:path";
 import { isRecord, parseMarkdownDocument } from "./markdown-document.js";
-import {
-  experimental_PluginRpcRefusal,
-  PluginCliError,
-  cliCommand,
-  defineCli,
-  type BbPluginApi,
-  type PluginCliContext,
-  type PluginRpcHandlers,
-} from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
+  Docs,
   MAX_TREE_ENTRIES,
   VAULTS_TAG,
-  docsRpcContract,
   documentTag,
+  documentTags,
   errorMessage,
   openedFileTag,
   pathTags,
@@ -57,7 +70,7 @@ const MENTION_SUMMARY_TTL_MS = 10_000;
 const PREVIEW_RENEW_BEFORE_MS = 2 * 60_000;
 const SUMMARY_READ_CONCURRENCY = 8;
 
-class CliUsageError extends PluginCliError {
+class CliUsageError extends CliError {
   constructor(message: string) {
     super(message, { code: "usage_error", exitCode: 2 });
   }
@@ -221,17 +234,9 @@ function hostPathDirname(filePath: string): string {
   return dirname;
 }
 
-function hostIdArgs(hostId: string | null | undefined): { hostId?: string } {
-  return hostId ? { hostId } : {};
-}
-
-function hostArgs(vault: Vault): { hostId?: string } {
-  return hostIdArgs(vault.hostId);
-}
-
 function syncEntryFromFile(
   relativePath: string,
-  file: Awaited<ReturnType<BbPluginApi["sdk"]["files"]["read"]>>,
+  file: HostFile,
 ): SyncStateEntry {
   return {
     remotePath: relativePath,
@@ -353,12 +358,42 @@ function waitForDelay(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-export default async function plugin(
-  bb: BbPluginApi,
-  watchVault: WatchVault = watchNativeVault,
+const inject = [
+  Cli,
+  Environments,
+  Files,
+  Hosts,
+  Http,
+  Mentions,
+  Projects,
+  Storage,
+  System,
+  Threads,
+] as const;
+type HostFile = Awaited<
+  ReturnType<ReturnType<Client<typeof Files>["defaultHost"]>["read"]>
+>;
+
+export function createDocsPlugin(watchVault: WatchVault = watchNativeVault) {
+  return definePlugin({
+    inject,
+    provides: [Docs],
+    apply(ctx) {
+      return register(ctx, watchVault);
+    },
+  });
+}
+export default createDocsPlugin();
+async function register(
+  ctx: ServerContext<typeof inject, readonly [typeof Docs]>,
+  watchVault: WatchVault,
 ) {
-  const db = bb.storage.database();
-  bb.storage.migrate(db, [
+  const { files, system: info } = ctx;
+  function fs(hostId: string | null | undefined) {
+    return hostId == null ? files.defaultHost() : files.onHost(hostId);
+  }
+  const db = ctx.storage.sqlite();
+  ctx.storage.migrate(db, [
     `CREATE TABLE IF NOT EXISTS vaults (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
@@ -426,15 +461,14 @@ export default async function plugin(
   if (seededDefaultVault) {
     const vault = getVault("personal");
     try {
-      await bb.sdk.files.mkdir({ path: vault.rootPath, recursive: true });
+      await fs(vault.hostId).mkdir({ path: vault.rootPath, recursive: true });
     } catch (error) {
-      bb.log.warn(`could not create default vault: ${errorMessage(error)}`);
+      ctx.log.warn(`could not create default vault: ${errorMessage(error)}`);
     }
   }
 
   function listVaultPaths(vault: Vault, signal?: AbortSignal) {
-    return bb.sdk.files.listPaths({
-      ...hostArgs(vault),
+    return fs(vault.hostId).listPaths({
       path: vault.rootPath,
       includeFiles: true,
       includeDirectories: true,
@@ -483,8 +517,7 @@ export default async function plugin(
             const index = nextIndex++;
             const notePath = markdownPaths[index]!;
             try {
-              const file = await bb.sdk.files.read({
-                ...hostArgs(vault),
+              const file = await fs(vault.hostId).read({
                 path: localFilePath(vault.rootPath, notePath),
                 rootPath: vault.rootPath,
                 ...(signal ? { signal } : {}),
@@ -564,9 +597,9 @@ export default async function plugin(
       }
       return changed;
     },
-    warn: (message) => bb.log.warn(message),
+    warn: (message) => ctx.log.warn(message),
   });
-  bb.onDispose(() => {
+  ctx.effect(() => () => {
     mentionLifetime.abort();
     mentionSummaries.clear();
     watches.stopAll();
@@ -616,7 +649,7 @@ export default async function plugin(
     try {
       const [{ entries, truncated }, hosts] = await Promise.all([
         listEntries(vault),
-        bb.sdk.hosts.list(),
+        ctx.hosts.list(),
       ]);
       const notes = await listNoteSummaries(vault, entries);
       treeSummaries.set(
@@ -637,7 +670,7 @@ export default async function plugin(
       return {
         vaults: listVaults(),
         vault,
-        hosts: await bb.sdk.hosts.list().catch(() => []),
+        hosts: await ctx.hosts.list().catch(() => []),
         entries: [],
         entryOrder: listEntryOrder(vault.id),
         notes: [],
@@ -650,8 +683,7 @@ export default async function plugin(
   async function readFile(vaultId: string | undefined, rawPath: unknown) {
     const vault = getVault(vaultId);
     const relativePath = requireVaultPath(rawPath);
-    const file = await bb.sdk.files.read({
-      ...hostArgs(vault),
+    const file = await fs(vault.hostId).read({
       path: localFilePath(vault.rootPath, relativePath),
       rootPath: vault.rootPath,
     });
@@ -670,8 +702,7 @@ export default async function plugin(
     const relativePath = requireVaultPath(args.rawPath);
     if (typeof args.content !== "string")
       throw new Error('"content" must be a string');
-    const result = await bb.sdk.files.write({
-      ...hostArgs(vault),
+    const result = await fs(vault.hostId).write({
       path: localFilePath(vault.rootPath, relativePath),
       rootPath: vault.rootPath,
       content: args.content,
@@ -703,8 +734,27 @@ export default async function plugin(
     return result;
   }
 
+  const observers = new Map<string, Set<() => void>>();
+  function follow(tags: readonly string[], refresh: () => void) {
+    for (const tag of tags) {
+      const listeners = observers.get(tag) ?? new Set();
+      listeners.add(refresh);
+      observers.set(tag, listeners);
+    }
+    return () => {
+      for (const tag of tags) {
+        const listeners = observers.get(tag);
+        listeners?.delete(refresh);
+        if (!listeners?.size) observers.delete(tag);
+      }
+    };
+  }
+
   function invalidate(tags: string[]): void {
-    bb.rpc.experimental_invalidate([...new Set(tags)]);
+    const changed = new Set(tags);
+    for (const tag of changed)
+      for (const refresh of observers.get(tag) ?? []) refresh();
+    documents.refreshTags([...changed]);
   }
 
   function treeChangedBy(
@@ -797,17 +847,11 @@ export default async function plugin(
           source.experimental_hostId ??
           (source.environmentId === null
             ? null
-            : (
-                await bb.sdk.environments.get({
-                  environmentId: source.environmentId,
-                })
-              ).hostId),
+            : (await ctx.environments.get(source.environmentId)).hostId),
       };
     }
     if (source.kind === "workspace" && source.environmentId) {
-      const environment = await bb.sdk.environments.get({
-        environmentId: source.environmentId,
-      });
+      const environment = await ctx.environments.get(source.environmentId);
       if (!environment.path) {
         throw new Error("This environment has no folder path");
       }
@@ -819,14 +863,11 @@ export default async function plugin(
     }
     if (source.kind === "workspace" && source.projectId) {
       const hostId =
-        source.experimental_hostId ??
-        (await bb.sdk.system.config()).primaryHostId;
+        source.experimental_hostId ?? (await info.config()).primaryHostId;
       if (!hostId) {
         throw new Error("This bb has no server machine yet");
       }
-      const project = await bb.sdk.projects.get({
-        projectId: source.projectId,
-      });
+      const project = await ctx.projects.get(source.projectId);
       const matchingSources = project.sources.filter(
         (projectSource) => projectSource.hostId === hostId,
       );
@@ -856,9 +897,7 @@ export default async function plugin(
         throw new Error("Thread-storage files require a thread ID");
       }
       const relativePath = requireThreadStoragePath(filePath);
-      const storage = await bb.sdk.threads.storageLocation({
-        threadId: source.threadId,
-      });
+      const storage = await ctx.threads.storage.location(source.threadId);
       if (!isAbsoluteHostPath(storage.storageRootPath)) {
         throw new Error("This thread has no absolute storage path");
       }
@@ -914,8 +953,7 @@ export default async function plugin(
   }
 
   async function moveWithinVault(vault: Vault, from: string, to: string) {
-    await bb.sdk.files.move({
-      ...hostArgs(vault),
+    await fs(vault.hostId).move({
       sourcePath: localFilePath(vault.rootPath, from),
       destinationPath: localFilePath(vault.rootPath, to),
       rootPath: vault.rootPath,
@@ -963,8 +1001,7 @@ export default async function plugin(
     const vault = getVault(vaultId);
     const relativePath = requireVaultPath(rawPath);
     return serializeVault(vault.id, async () => {
-      await bb.sdk.files.remove({
-        ...hostArgs(vault),
+      await fs(vault.hostId).remove({
         path: localFilePath(vault.rootPath, relativePath),
         rootPath: vault.rootPath,
         recursive,
@@ -994,10 +1031,9 @@ export default async function plugin(
   async function readExistingFile(
     vault: Vault,
     relativePath: string,
-  ): Promise<Awaited<ReturnType<typeof bb.sdk.files.read>> | null> {
+  ): Promise<HostFile | null> {
     try {
-      return await bb.sdk.files.read({
-        ...hostArgs(vault),
+      return await fs(vault.hostId).read({
         path: localFilePath(vault.rootPath, relativePath),
         rootPath: vault.rootPath,
       });
@@ -1276,8 +1312,7 @@ export default async function plugin(
     for (const directory of [...directories].sort()) {
       if (currentByPath.get(directory)?.kind === "directory") continue;
       try {
-        await bb.sdk.files.mkdir({
-          ...hostArgs(vault),
+        await fs(vault.hostId).mkdir({
           path: localFilePath(vault.rootPath, directory),
           rootPath: vault.rootPath,
           recursive: true,
@@ -1389,8 +1424,7 @@ export default async function plugin(
         return lease;
       if (previewLeases.get(key) !== cached) return previewLease(vault);
     }
-    const next = bb.sdk.files.createPreview({
-      ...hostArgs(vault),
+    const next = fs(vault.hostId).createPreview({
       rootPath: vault.rootPath,
     });
     previewLeases.set(key, next);
@@ -1416,7 +1450,7 @@ export default async function plugin(
     return (await readExistingFile(vault, desired)) === null ? desired : null;
   }
 
-  const handlers: PluginRpcHandlers<typeof docsRpcContract> = {
+  const handlers = {
     async readProposal(input) {
       return readProposal(getVault(input.vaultId).id, input.path);
     },
@@ -1540,7 +1574,7 @@ export default async function plugin(
         const [file, preview] = await Promise.all([
           readFile(vault.id, input.path).catch((error: unknown) => {
             if (!isMissingFileError(error)) throw error;
-            throw new experimental_PluginRpcRefusal({
+            throw new Refusal({
               code: "not_found",
               message: `Path does not exist: ${input.path}`,
             });
@@ -1567,7 +1601,7 @@ export default async function plugin(
           expectedSha256: input.expectedSha256,
         });
         if (result.outcome === "conflict")
-          throw new experimental_PluginRpcRefusal({
+          throw new Refusal({
             code: "conflict",
             message: "This document changed elsewhere.",
           });
@@ -1599,8 +1633,7 @@ export default async function plugin(
     async createFolder(input) {
       const vault = getVault(input.vaultId);
       const relativePath = requireVaultPath(input.path);
-      await bb.sdk.files.mkdir({
-        ...hostArgs(vault),
+      await fs(vault.hostId).mkdir({
         path: localFilePath(vault.rootPath, relativePath),
         rootPath: vault.rootPath,
         recursive: false,
@@ -1664,8 +1697,7 @@ export default async function plugin(
         throw new Error('"rootPath" must be absolute');
       const hostId = optionalString(input.hostId) ?? null;
       const resolvedRoot = normalizeHostRoot(rootPath);
-      await bb.sdk.files.mkdir({
-        ...hostIdArgs(hostId),
+      await fs(hostId).mkdir({
         path: resolvedRoot,
         recursive: true,
       });
@@ -1736,8 +1768,7 @@ export default async function plugin(
     async preparePreview(input) {
       const vault = getVault(input.vaultId);
       const relativePath = requireVaultPath(input.path);
-      await bb.sdk.files.read({
-        ...hostArgs(vault),
+      await fs(vault.hostId).read({
         path: localFilePath(vault.rootPath, relativePath),
         rootPath: vault.rootPath,
       });
@@ -1752,14 +1783,12 @@ export default async function plugin(
       if (previewPath === null)
         throw new Error("Opened files must stay inside their root");
       const args = {
-        ...hostIdArgs(target.hostId),
         path: target.path,
         rootPath: target.rootPath,
       };
       const [file, preview] = await Promise.all([
-        bb.sdk.files.read(args),
-        bb.sdk.files.createPreview({
-          ...hostIdArgs(target.hostId),
+        fs(target.hostId).read(args),
+        fs(target.hostId).createPreview({
           rootPath: target.rootPath,
         }),
       ]);
@@ -1771,8 +1800,7 @@ export default async function plugin(
     },
     async saveOpenedFile(input) {
       const target = await resolveOpenerFile(input.source, input.path);
-      const result = await bb.sdk.files.write({
-        ...hostIdArgs(target.hostId),
+      const result = await fs(target.hostId).write({
         path: target.path,
         rootPath: target.rootPath,
         content: input.content,
@@ -1787,12 +1815,81 @@ export default async function plugin(
       }
       return result;
     },
-  };
+  } satisfies Implementation<typeof Docs>;
 
-  bb.rpc.register(docsRpcContract, handlers);
+  function watchVaultRead(
+    vaultId: string | undefined,
+    refresh: () => void,
+    path?: string,
+    renewPreview = false,
+  ) {
+    let current: Vault | undefined;
+    let release: (() => void) | undefined;
+    function select() {
+      const vault = listVaults().find(
+        (v) => vaultId === undefined || v.id === vaultId,
+      );
+      if (current?.id === vault?.id) return false;
+      release?.();
+      release = undefined;
+      current = vault;
+      if (vault) {
+        const watch = new AbortController();
+        watches.retain(vault.id, watch.signal);
+        if (renewPreview && path !== undefined)
+          void renewPreviewWhileWatched(vault, path, watch.signal);
+        const stop = follow(
+          path === undefined
+            ? [vaultTag(vault.id), treeTag(vault.id)]
+            : documentTags(vault.id, path),
+          refresh,
+        );
+        release = () => {
+          watch.abort();
+          stop();
+        };
+      }
+      return true;
+    }
+    select();
+    const stop = follow([VAULTS_TAG], () => {
+      if (select() || path === undefined) refresh();
+    });
+    return () => {
+      stop();
+      release?.();
+    };
+  }
+  const documents = ctx.provide(Docs, {
+    ...handlers,
+    listNotes: {
+      read: handlers.listNotes,
+      watch(input, { refresh }) {
+        return watchVaultRead(input.vaultId, refresh);
+      },
+    },
+    readDocument: {
+      read: handlers.readDocument,
+      watch(input, { refresh }) {
+        return watchVaultRead(input.vaultId, refresh, input.path, true);
+      },
+    },
+    preparePreview: {
+      read: handlers.preparePreview,
+      watch(input, { refresh }) {
+        return watchVaultRead(input.vaultId, refresh, input.path);
+      },
+    },
+    openFile: {
+      read: handlers.openFile,
+      watch(input, { refresh }) {
+        return follow([openedFileTag(input.source, input.path)], refresh);
+      },
+    },
+  });
 
   async function readHttpInput<Schema extends z.ZodType>(
-    context: Parameters<Parameters<BbPluginApi["http"]["route"]>[2]>[0],
+    context: Parameters<Parameters<Client<typeof Http>["route"]>[2]>[0],
     schema: Schema,
   ): Promise<
     { ok: true; value: z.output<Schema> } | { ok: false; response: Response }
@@ -1841,7 +1938,7 @@ export default async function plugin(
     schema: Schema,
     handle: (input: z.output<Schema>) => object | Promise<object>,
   ): void {
-    bb.http.route(
+    ctx.http.route(
       "POST",
       routePath,
       async (context) => {
@@ -1853,7 +1950,7 @@ export default async function plugin(
     );
   }
 
-  routeRpc("/list", docsRpcContract.listNotes.input, handlers.listNotes);
+  routeRpc("/list", Docs.members.listNotes.input, handlers.listNotes);
 
   function resolveHostPath(rootPath: string, candidate: string): string {
     const resolved = resolvePath({ rootPath, path: candidate });
@@ -1864,18 +1961,16 @@ export default async function plugin(
 
   async function resolveWorkspaceHostId(
     args: SyncCliArgs,
-    context: PluginCliContext,
+    context: CliContext,
   ): Promise<string | undefined> {
     if (args.workspaceHostId) return args.workspaceHostId;
     if (!context.threadId) return undefined;
-    const thread = await bb.sdk.threads.get({ threadId: context.threadId });
+    const thread = await ctx.threads.get(context.threadId);
     if (!thread.environmentId)
       throw new CliUsageError(
         "This thread has no environment for local files; pass --host <machine>.",
       );
-    const environment = await bb.sdk.environments.get({
-      environmentId: thread.environmentId,
-    });
+    const environment = await ctx.environments.get(thread.environmentId);
     return environment.hostId;
   }
 
@@ -1883,10 +1978,9 @@ export default async function plugin(
     rootPath: string,
     hostId: string | undefined,
     relativePath: string,
-  ): Promise<Awaited<ReturnType<typeof bb.sdk.files.read>> | null> {
+  ): Promise<HostFile | null> {
     try {
-      return await bb.sdk.files.read({
-        ...hostIdArgs(hostId),
+      return await fs(hostId).read({
         path: localFilePath(rootPath, relativePath),
         rootPath,
       });
@@ -1953,8 +2047,7 @@ export default async function plugin(
     state: SyncState,
     expectedSha256: string | null,
   ): Promise<void> {
-    const result = await bb.sdk.files.write({
-      ...hostIdArgs(hostId),
+    const result = await fs(hostId).write({
       path: localFilePath(rootPath, SYNC_STATE_FILE),
       rootPath,
       content: `${JSON.stringify(state, null, 2)}\n`,
@@ -2041,7 +2134,7 @@ export default async function plugin(
     ].join("\n");
   }
 
-  async function runPull(args: SyncCliArgs, context: PluginCliContext) {
+  async function runPull(args: SyncCliArgs, context: CliContext) {
     const scope = parsePullScope(args);
     const snapshot = await syncSnapshot(args.vaultId, scope);
     const cwd = context.cwd ?? process.cwd();
@@ -2135,22 +2228,19 @@ export default async function plugin(
     const deleted: string[] = [];
     const deletedDirectories: string[] = [];
     try {
-      await bb.sdk.files.mkdir({
-        ...hostIdArgs(hostId),
+      await fs(hostId).mkdir({
         path: rootPath,
         recursive: true,
       });
       for (const directory of snapshot.directories) {
-        await bb.sdk.files.mkdir({
-          ...hostIdArgs(hostId),
+        await fs(hostId).mkdir({
           path: localFilePath(rootPath, directory),
           rootPath,
           recursive: true,
         });
       }
       for (const write of writes) {
-        const result = await bb.sdk.files.write({
-          ...hostIdArgs(hostId),
+        const result = await fs(hostId).write({
           path: localFilePath(rootPath, write.file.localPath),
           rootPath,
           content: write.file.content,
@@ -2176,8 +2266,7 @@ export default async function plugin(
             `Local file changed during pull: ${deletion.path}; rerun pull to recover`,
           );
         }
-        await bb.sdk.files.remove({
-          ...hostIdArgs(hostId),
+        await fs(hostId).remove({
           path: localFilePath(rootPath, deletion.path),
           rootPath,
           recursive: false,
@@ -2190,8 +2279,7 @@ export default async function plugin(
           right.localeCompare(left),
       )) {
         try {
-          await bb.sdk.files.remove({
-            ...hostIdArgs(hostId),
+          await fs(hostId).remove({
             path: localFilePath(rootPath, directory),
             rootPath,
             recursive: false,
@@ -2238,7 +2326,7 @@ export default async function plugin(
 
   async function runPushPlan(
     args: SyncCliArgs,
-    context: PluginCliContext,
+    context: CliContext,
     apply: boolean,
   ) {
     const cwd = context.cwd ?? process.cwd();
@@ -2266,8 +2354,7 @@ export default async function plugin(
       existing.state.vault.id,
       existing.state.scope,
     );
-    const listing = await bb.sdk.files.listPaths({
-      ...hostIdArgs(hostId),
+    const listing = await fs(hostId).listPaths({
       path: rootPath,
       includeFiles: true,
       includeDirectories: true,
@@ -2293,10 +2380,7 @@ export default async function plugin(
           return false;
         }
       });
-    const localFiles = new Map<
-      string,
-      Awaited<ReturnType<typeof bb.sdk.files.read>>
-    >();
+    const localFiles = new Map<string, HostFile>();
     for (const entry of localPaths) {
       if (entry.kind !== "file") continue;
       const file = await readWorkspaceFile(rootPath, hostId, entry.path);
@@ -2599,17 +2683,17 @@ export default async function plugin(
     }
     return JSON.stringify(result, null, 2);
   }
-  routeRpc("/read", docsRpcContract.readNote.input, handlers.readNote);
-  routeRpc("/write", docsRpcContract.saveNote.input, handlers.saveNote);
-  routeRpc("/mkdir", docsRpcContract.createFolder.input, handlers.createFolder);
-  routeRpc("/move", docsRpcContract.movePath.input, handlers.movePath);
-  routeRpc("/remove", docsRpcContract.deletePath.input, handlers.deletePath);
+  routeRpc("/read", Docs.members.readNote.input, handlers.readNote);
+  routeRpc("/write", Docs.members.saveNote.input, handlers.saveNote);
+  routeRpc("/mkdir", Docs.members.createFolder.input, handlers.createFolder);
+  routeRpc("/move", Docs.members.movePath.input, handlers.movePath);
+  routeRpc("/remove", Docs.members.deletePath.input, handlers.deletePath);
   routeRpc(
     "/sync/snapshot",
-    docsRpcContract.syncSnapshot.input,
+    Docs.members.syncSnapshot.input,
     handlers.syncSnapshot,
   );
-  routeRpc("/sync/apply", docsRpcContract.syncApply.input, handlers.syncApply);
+  routeRpc("/sync/apply", Docs.members.syncApply.input, handlers.syncApply);
 
   function renderCliResult(
     command: string,
@@ -2710,7 +2794,7 @@ export default async function plugin(
     ]),
   );
 
-  bb.cli.register(
+  ctx.cli.register(
     defineCli({
       name: "docs",
       summary: "Discover and safely sync Docs vaults",
@@ -2768,8 +2852,7 @@ export default async function plugin(
               }),
               context,
             );
-            const file = await bb.sdk.files.read({
-              ...hostIdArgs(hostId),
+            const file = await fs(hostId).read({
               path: candidatePath,
               rootPath: hostPathDirname(candidatePath),
             });
@@ -3195,15 +3278,15 @@ export default async function plugin(
     }),
   );
 
-  bb.ui.registerMentionProvider({
+  ctx.mentions.register({
     id: "note",
     label: "Docs",
-    async search({ query, experimental_signal }) {
+    async search({ query, signal }) {
       const needle = query.trim().toLowerCase();
       const matches = [];
       for (const vault of listVaults()) {
         const notes = await mentionNoteSummaries(vault);
-        experimental_signal.throwIfAborted();
+        signal.throwIfAborted();
         for (const note of notes) {
           if (
             needle &&
@@ -3238,30 +3321,6 @@ export default async function plugin(
             : "\n\nProposal version: none. Use bb docs propose to suggest changes for approval."),
       };
     },
-  });
-
-  bb.rpc.experimental_whileWatched("listNotes", (read, signal) => {
-    if (!("input" in read)) return;
-    const input = docsRpcContract.listNotes.input.safeParse(read.input);
-    if (!input.success) return;
-    const vault = listVaults().find((candidate) =>
-      input.data.vaultId === undefined
-        ? true
-        : candidate.id === input.data.vaultId,
-    );
-    if (vault) watches.retain(vault.id, signal);
-  });
-
-  bb.rpc.experimental_whileWatched("readDocument", (read, signal) => {
-    if (!("input" in read)) return;
-    const input = docsRpcContract.readDocument.input.safeParse(read.input);
-    if (!input.success) return;
-    const vault = listVaults().find(
-      (candidate) => candidate.id === input.data.vaultId,
-    );
-    if (!vault) return;
-    watches.retain(vault.id, signal);
-    void renewPreviewWhileWatched(vault, input.data.path, signal);
   });
 
   async function renewPreviewWhileWatched(

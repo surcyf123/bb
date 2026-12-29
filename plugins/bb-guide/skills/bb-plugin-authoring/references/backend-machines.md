@@ -16,6 +16,13 @@ attached environment's retirement policy. The default is false, so manually
 enrolled machines and provider-managed machines intended to persist are never
 removed automatically.
 
+Set `reachableServerRouteKinds` when the provider's machines cannot reach every
+server route kind, for example `["relay", "custom"]` for cloud sandboxes that
+are off the user's network and tailnet. Core then installs those machines only
+on routes of these kinds, in the user's order, and sends their daemons only
+those routes. Omit it when the machines can reach every kind; manually enrolled
+machines always can.
+
 ```ts
 import type { BbPluginApi, MachineExecutor } from "@get-bb/plugin-sdk";
 import { z } from "zod";
@@ -223,8 +230,14 @@ and apps reach this server: `id`, `displayName`, `description`, `routeKind`
 (`"local-network" | "private-overlay" | "relay" | "custom"`; core treats a
 plugin built before SDK 0.6.188 that omits it as `"custom"`), `availability()`, `acquire({ key, hostId, signal })`
 returning a `ServerAccessGrant` or `{ status: "failed", message }`, and
-`release({ key, hostId, grantId })`. The ids `direct` and `local-network`
-are reserved for core.
+`release({ key, hostId, grantId })`. The id `direct` is
+reserved for core. The bundled Local network plugin uses `local-network`.
+
+`availability()` may add `otherUrls` for a computer that has several addresses on
+the same route. `bb.experimental_serverAccess.listenOn(addresses)` opens bb's port
+on private IPv4 addresses of this computer. bb opens them only while the user
+added Local network and Require sign-in is on; the answer's `permission` says
+which one is missing.
 
 Every available provider is a route; core has no separate on/off for plugin
 routes, so a plugin stops offering its route by reporting it unavailable or

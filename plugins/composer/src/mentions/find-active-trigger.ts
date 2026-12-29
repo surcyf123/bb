@@ -1,11 +1,9 @@
-import type {
-  ExperimentalComposerCommandTrigger,
-  PluginMentionTrigger,
-} from "@get-bb/plugin-sdk";
+import type { MentionTrigger } from "@get-bb/plugin/server";
+import type { ComposerCommandTrigger } from "@get-bb/plugin/experimental-ui";
 
 export type TypeaheadTrigger =
-  | { char: PluginMentionTrigger; kind: "mention" }
-  | { char: ExperimentalComposerCommandTrigger; kind: "command" };
+  | { char: MentionTrigger; kind: "mention" }
+  | { char: ComposerCommandTrigger; kind: "command" };
 
 export type ActiveTrigger = TypeaheadTrigger & {
   query: string;
@@ -13,7 +11,7 @@ export type ActiveTrigger = TypeaheadTrigger & {
   to: number;
 };
 
-export function commandPillDismissedRangeEnd({
+export function pillDismissedRangeEnd({
   triggerPosition,
   trailingText,
 }: {

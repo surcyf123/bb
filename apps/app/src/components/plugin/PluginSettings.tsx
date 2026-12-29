@@ -1,3 +1,4 @@
+import { PluginEnabledSwitch } from "@/components/plugin/PluginEnabledSwitch";
 import { ExpandableText } from "@bb/shared-ui/expandable-text";
 import { usePluginEnabledMutation } from "@/components/plugin/usePluginEnabledMutation";
 import { useId, useState, type FocusEvent } from "react";
@@ -52,8 +53,14 @@ const INVALID_NUMBER_DRAFT = Symbol();
 const MULTILINE_TEXTAREA_CLASS =
   "max-h-96 min-h-32 w-full resize-y overflow-y-auto font-mono text-xs field-sizing-content";
 function multilineRows(value: string): number {
-  const lines = value.split("\n").length;
-  return Math.min(MULTILINE_MAX_ROWS, Math.max(MULTILINE_MIN_ROWS, lines + 1));
+  let rows = 2;
+  for (let start = 0; rows < MULTILINE_MAX_ROWS;) {
+    const end = value.indexOf("\n", start);
+    if (end === -1) break;
+    rows += 1;
+    start = end + 1;
+  }
+  return Math.max(MULTILINE_MIN_ROWS, rows);
 }
 
 function isMultilineSetting(descriptor: PluginSettingFieldDescriptor): boolean {
@@ -312,6 +319,8 @@ function AutosavingPluginSetting({
 }: AutosavingPluginSettingProps) {
   const queryClient = useQueryClient();
   const messageId = useId();
+  const savesOnChange =
+    descriptor.type !== "string" && descriptor.type !== "number";
   const initialDraft = initialSettingDraft(descriptor, storedValue);
   const [draftState, setDraftState] = useState({
     value: initialDraft,
@@ -356,7 +365,11 @@ function AutosavingPluginSetting({
     syncedInputs.isPending !== syncInputs.isPending
   ) {
     setSyncedInputs(syncInputs);
-    if (!draftState.hasNewerDraft && !save.isPending && !save.isError) {
+    if (
+      !draftState.hasNewerDraft &&
+      !save.isPending &&
+      (!save.isError || savesOnChange)
+    ) {
       const value =
         save.isSuccess && syncedInputs.initialDraft === initialDraft
           ? initialSettingDraft(descriptor, save.data.values[settingKey])
@@ -368,11 +381,10 @@ function AutosavingPluginSetting({
   function changeDraft(value: string | boolean): void {
     setDraftState({
       value,
-      hasNewerDraft:
-        descriptor.type === "string" || descriptor.type === "number",
+      hasNewerDraft: !savesOnChange,
     });
     if (!save.isPending) save.reset();
-    if (descriptor.type !== "string" && descriptor.type !== "number") {
+    if (savesOnChange) {
       save.mutate(value);
     }
   }
@@ -657,12 +669,13 @@ function PluginSettingsContent({
             ) : null}
           </div>
         </div>
-        <Switch
+        <PluginEnabledSwitch
           className="mr-[17px] mt-1"
-          checked={enabled}
-          disabled={toggle.isPending}
-          onCheckedChange={(next) => toggle.mutate(next)}
-          aria-label={`${enabled ? "Disable" : "Enable"} ${plugin.id}`}
+          plugin={plugin}
+          enabled={enabled}
+          pending={toggle.isPending}
+          onChange={(next) => toggle.mutate(next)}
+          label={plugin.id}
         />
       </header>
       <ResourceDetailStack className="mt-6">

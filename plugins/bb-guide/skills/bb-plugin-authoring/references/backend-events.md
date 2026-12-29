@@ -127,7 +127,7 @@ Provider success does not guarantee the path was deleted. Delivery is
 ephemeral, so reconcile external state on startup, reconnect, and
 periodically.
 
-### bb.experimental_hooks — the dispatch checkpoint
+### bb.experimental_hooks — the dispatch checkpoint (Next: see backend-ui-lifecycle.md)
 
 **Hooks are questions core asks.** Core stops, hands your handler a context, and
 acts on what you return. `"thread.delete_finalize"` is in backend-sdk.md; this
@@ -380,7 +380,7 @@ bb.http.experimental_websocket(
 
 Define method names plus runtime input/output schemas once, then register
 handlers against that contract. Schemas use validator-neutral Standard Schema
-v1, which Zod 4 implements directly. The server RPC boundary validates input
+v1 (Valibot, Zod 4, etc.). The server RPC boundary validates input
 before it invokes the handler. It validates output before serialization.
 Handler parameters and return values are inferred from the schemas.
 Method names can use dot-separated segments with letters, digits, `-`, and `_`.

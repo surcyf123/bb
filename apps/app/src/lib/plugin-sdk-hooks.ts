@@ -85,6 +85,7 @@ import {
   withRetiredAppPanelMembers,
 } from "@/lib/plugin-panel-controller";
 import {
+  getAnyPanelTabOwnerId,
   getThreadFixedTabOwnerId,
   getPluginFixedTabOwnerId,
   useAppFixedTabTarget,
@@ -335,7 +336,9 @@ function useExperimentalFixedTabTarget<Target extends JsonValue>(
       ? getPluginFixedTabOwnerId(pluginId, tab.panelId)
       : tab.context.kind === "thread"
         ? getThreadFixedTabOwnerId(pluginId)
-        : getPluginFixedTabOwnerId(pluginId, tab.context.panelId),
+        : tab.context.kind === "panel"
+          ? getAnyPanelTabOwnerId(pluginId)
+          : getPluginFixedTabOwnerId(pluginId, tab.context.panelId),
     tab.id,
   );
   if (state === null || tab.experimental_target === undefined) return null;
@@ -837,7 +840,8 @@ const rpcQueryHosts = new WeakMap<
   Map<string | null, RpcQueryHost>
 >();
 
-function rpcQueryHostFor(
+export { watchRpcStream } from "@get-bb/plugin-sdk/internal/rpc-query-host";
+export function rpcQueryHostFor(
   pluginId: string | null,
   queryClient: QueryClient,
 ): RpcQueryHost {

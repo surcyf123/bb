@@ -17,6 +17,7 @@ import {
   type AvailableModel,
   type ClientTurnRequestId,
   type DynamicTool,
+  type DynamicToolNamespace,
   type InstructionMode,
   type PendingInteractionResolution,
   type PromptInput,
@@ -35,6 +36,7 @@ import { createDeltaAssembler } from "@bb/provider-bridge-protocol/assembler";
 import type {
   experimental_PluginServerBridge as PluginServerBridge,
   experimental_PluginServerBridgeAttachmentRequest as PluginServerBridgeAttachmentRequest,
+  experimental_PluginServerBridgeAttachmentWriteRequest as PluginServerBridgeAttachmentWriteRequest,
   experimental_PluginServerBridgeFactory as PluginServerBridgeFactory,
   experimental_PluginServerBridgeInteractionRequest as PluginServerBridgeInteractionRequest,
   experimental_PluginServerBridgeToolCallRequest as PluginServerBridgeToolCallRequest,
@@ -42,7 +44,10 @@ import type {
 import { z } from "zod";
 import { ingestThreadEvents } from "../../internal/events.js";
 import type { LoggedPendingInteractionWorkSessionDeps } from "../../types.js";
-import { readAttachmentRange } from "../projects/attachments.js";
+import {
+  readAttachmentRange,
+  storeThreadAttachment,
+} from "../projects/attachments.js";
 import { listOpenThreadBackgroundTasks } from "../threads/background-task-reconciliation.js";
 import {
   runThreadPluginToolCall,
@@ -58,6 +63,7 @@ export const SERVER_PLACEMENT_HOST_ID = "bb-server";
 
 interface ServerBridgeSessionArgs {
   dynamicTools: DynamicTool[];
+  dynamicToolNamespaces: DynamicToolNamespace[];
   instructionMode: InstructionMode;
   instructions: string;
   options: RuntimeThreadExecutionOptions;
@@ -436,13 +442,31 @@ export function createServerBridgeRuntime(
     }
   }
 
-  async function readAttachment(request: PluginServerBridgeAttachmentRequest) {
-    const thread = getThread(deps.db, request.threadId);
+  function ownThread(threadId: string) {
+    const thread = getThread(deps.db, threadId);
     if (thread === null || thread.providerId !== providerId) {
       throw new Error(
-        `Thread ${request.threadId} is not a thread of provider "${providerId}"`,
+        `Thread ${threadId} is not a thread of provider "${providerId}"`,
       );
     }
+    return thread;
+  }
+
+  async function writeAttachment(
+    request: PluginServerBridgeAttachmentWriteRequest,
+  ) {
+    const thread = ownThread(request.threadId);
+    return storeThreadAttachment(deps.db, deps.config.dataDir, {
+      projectId: thread.projectId,
+      threadId: thread.id,
+      name: request.name,
+      mimeType: request.mimeType,
+      bytes: request.bytes,
+    });
+  }
+
+  async function readAttachment(request: PluginServerBridgeAttachmentRequest) {
+    const thread = ownThread(request.threadId);
     return readAttachmentRange(
       deps.db,
       deps.config.dataDir,
@@ -476,6 +500,7 @@ export function createServerBridgeRuntime(
     requestInteraction,
     callTool,
     readAttachment,
+    writeAttachment,
     modelsChanged(): void {
       if (!disposed) {
         deps.hub.notifySystem(["provider-registrations-changed"]);
@@ -638,12 +663,17 @@ export function createServerBridgeRuntime(
     async submitTurn(turn) {
       const options = toBridgeOptions(turn.options, turn.instructions);
       let session = sessions.get(turn.threadId);
-      if (session === undefined || !session.attached) {
+      if (
+        session === undefined ||
+        !session.attached ||
+        session.providerThreadId !== turn.providerThreadId
+      ) {
         resetAssembly(turn.threadId);
         const construction = {
           threadId: turn.threadId,
           options,
           dynamicTools: turn.dynamicTools,
+          dynamicToolNamespaces: turn.dynamicToolNamespaces,
           instructionMode: turn.instructionMode,
         };
         const identity =
@@ -670,6 +700,7 @@ export function createServerBridgeRuntime(
         clientRequestId: turn.clientRequestId,
         options,
         dynamicTools: turn.dynamicTools,
+        dynamicToolNamespaces: turn.dynamicToolNamespaces,
       });
       return { providerThreadId: session.providerThreadId };
     },
@@ -687,6 +718,7 @@ export function createServerBridgeRuntime(
         input: steer.input,
         clientRequestId: steer.clientRequestId,
         dynamicTools: steer.dynamicTools,
+        dynamicToolNamespaces: steer.dynamicToolNamespaces,
         options: toBridgeOptions(steer.options, steer.instructions),
         expectedTurnId: steer.expectedTurnId,
       });

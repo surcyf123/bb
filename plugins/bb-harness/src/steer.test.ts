@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ThreadDelta } from "@get-bb/plugin-sdk/provider-bridge";
+import type { ThreadDelta } from "@get-bb/plugin/provider-bridge";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createPiBridge, reportProblem, type PiBridge } from "./bridge.js";
 import { createEchoModels } from "./echo-model.js";
@@ -59,6 +59,7 @@ function startServer(directory: string): Server {
       callTool: () => Promise.reject(new Error("not called here")),
       modelsChanged: () => {},
       readAttachment: () => Promise.reject(new Error("no attachments")),
+      writeAttachment: () => Promise.reject(new Error("no attachments")),
     },
     log,
     presenters: new Map([[waitTool.tool.name, DEFAULT_TOOL_PRESENTER]]),

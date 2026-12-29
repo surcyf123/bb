@@ -1,5 +1,5 @@
 import { experimental_BbHttpError } from "@get-bb/plugin-sdk";
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { createFakePluginHost, startPlugin } from "@get-bb/plugin/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   type Db,
@@ -12,6 +12,7 @@ import {
   migrations,
   ownWorker,
 } from "./data.js";
+import type { ReadDecision } from "./retry-handoff.js";
 import plugin from "./server.js";
 import {
   createWorkflowService,
@@ -22,6 +23,7 @@ import {
   DEFAULT_WORKFLOW_SETTINGS,
   type WorkflowSettings,
 } from "./settings.js";
+import { testServices } from "./test-services.js";
 
 async function eventually(
   assertion: () => void | Promise<void>,
@@ -70,7 +72,7 @@ interface WorkerState {
   deleted: boolean;
 }
 
-function setup(
+async function setup(
   settings: WorkflowSettings = DEFAULT_WORKFLOW_SETTINGS,
   files: Record<string, string> = {},
 ) {
@@ -199,9 +201,15 @@ function setup(
       },
     },
   });
-  const db = bb.storage.database();
-  bb.storage.migrate(db, migrations);
-  const service = createWorkflowService(bb, db, settings);
+  const refreshes: string[] = [];
+  const readDecision = vi.fn<ReadDecision>(async () => "absent");
+  const { context, db } = await testServices(bb, {
+    readDecision,
+    refresh: (threadId) => {
+      refreshes.push(threadId);
+    },
+  });
+  const service = createWorkflowService(context, db, settings);
 
   async function start(workflowSource: string) {
     return service.start({
@@ -214,6 +222,9 @@ function setup(
   }
 
   return {
+    context,
+    readDecision,
+    refreshes,
     bb,
     db,
     harness,
@@ -279,7 +290,7 @@ function expiredRunWithWorkers(
 }
 
 describe("workflow service policy integration", () => {
-  const harnesses: Array<ReturnType<typeof setup>["harness"]> = [];
+  const harnesses: Array<Awaited<ReturnType<typeof setup>>["harness"]> = [];
 
   afterEach(async () => {
     await Promise.all(harnesses.map((harness) => harness.dispose()));
@@ -353,7 +364,7 @@ describe("workflow service policy integration", () => {
   ] as const)(
     "resolves reasoning: $discovery/$efforts parent=$parent requested=$requested",
     async ({ discovery, efforts, parent, requested, resolved }) => {
-      const test = setup();
+      const test = await setup();
       harnesses.push(test.harness);
       test.harness.sdk.stub("providers.models", async () => ({
         providers: [],
@@ -436,7 +447,7 @@ describe("workflow service policy integration", () => {
   ] as const)(
     "discovers reasoning for an unknown model: parent=$parent requested=$requested",
     async ({ parent, requested, resolved }) => {
-      const test = setup();
+      const test = await setup();
       harnesses.push(test.harness);
       test.harness.sdk.stub("providers.models", async (args: ModelsArgs) => ({
         providers: [],
@@ -501,7 +512,7 @@ describe("workflow service policy integration", () => {
   );
 
   it("aborts the model catalog request when the run is stopped", async () => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     const discoverySignals: AbortSignal[] = [];
     test.harness.sdk.stub("providers.models", async (args: ModelsArgs) => {
@@ -567,7 +578,7 @@ describe("workflow service policy integration", () => {
       },
     });
     harnesses.push(harness);
-    await plugin(bb);
+    await startPlugin(plugin, { bb });
     expect(harness.registrations.settingsDescriptors).not.toEqual({});
 
     const first = JSON.parse(
@@ -617,7 +628,7 @@ describe("workflow service policy integration", () => {
   it("resolves named and path children on the origin host", async () => {
     const named = source("return { kind: 'named', args };", "named-child");
     const path = source("return { kind: 'path', args };", "path-child");
-    const test = setup(DEFAULT_WORKFLOW_SETTINGS, {
+    const test = await setup(DEFAULT_WORKFLOW_SETTINGS, {
       "/workspace/.bb/workflows/named-child.js": named,
       "/workspace/child.js": path,
     });
@@ -642,18 +653,18 @@ describe("workflow service policy integration", () => {
     );
     expect(test.harness.sdk.callsTo("files.read")).toEqual([
       [
-        {
+        expect.objectContaining({
           hostId: "host-1",
           path: "/workspace/.bb/workflows/named-child.js",
           rootPath: "/workspace",
-        },
+        }),
       ],
       [
-        {
+        expect.objectContaining({
           hostId: "host-1",
           path: "/workspace/child.js",
           rootPath: "/workspace",
-        },
+        }),
       ],
     ]);
     controller.abort();
@@ -661,7 +672,7 @@ describe("workflow service policy integration", () => {
   });
 
   it("cancels queued workflows when their origin was deleted while offline", async () => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     const run = await test.start(source(`return await agent("never launch");`));
     test.deleteOrigin();
@@ -682,7 +693,7 @@ describe("workflow service policy integration", () => {
   });
 
   it("serializes parallel nested preparation but launches child agents concurrently", async () => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     const reads: string[] = [];
     let releaseFirst: (() => void) | undefined;
@@ -744,7 +755,7 @@ describe("workflow service policy integration", () => {
   });
 
   it("recovers nested launch ordering after failure and queues inline with path sources", async () => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     const reads: string[] = [];
     let releaseMissing: (() => void) | undefined;
@@ -787,7 +798,7 @@ describe("workflow service policy integration", () => {
   });
 
   it("shares call ordering, cache identity, and limits with an inline child VM", async () => {
-    const test = setup({
+    const test = await setup({
       ...DEFAULT_WORKFLOW_SETTINGS,
       maxAgentCalls: 2,
       maxConcurrentAgents: 1,
@@ -838,7 +849,7 @@ describe("workflow service policy integration", () => {
   });
 
   it("uses global run concurrency and per-run agent concurrency settings", async () => {
-    const test = setup({
+    const test = await setup({
       ...DEFAULT_WORKFLOW_SETTINGS,
       maxActiveRuns: 1,
       maxConcurrentAgents: 1,
@@ -873,7 +884,7 @@ describe("workflow service policy integration", () => {
   ])(
     "accepts %s whole-output fences in the structured text fallback",
     async (_label, output) => {
-      const test = setup();
+      const test = await setup();
       harnesses.push(test.harness);
       const run = await test.start(
         source(`return await agent("structured", {
@@ -916,7 +927,7 @@ describe("workflow service policy integration", () => {
       'Result follows:\n```json\n{"answer":42}\n```',
     ],
   ])("does not normalize %s", async (_label, output) => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     const run = await test.start(
       source(`return await agent("strict-structured", {
@@ -969,7 +980,7 @@ describe("workflow service policy integration", () => {
   });
 
   it("keeps an awaited corrective turn alive until its valid retry completes", async () => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     const run = await test.start(
       source(`return await agent("repair-structured", {
@@ -1028,7 +1039,7 @@ describe("workflow service policy integration", () => {
   });
 
   it("still cancels a genuinely detached call when its parent succeeds", async () => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     const run = await test.start(
       source(`
@@ -1072,7 +1083,7 @@ describe("workflow service policy integration", () => {
   });
 
   it("rejects child schema failures and recursive grandchildren", async () => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     const invalidChild = `export const meta = {
       name: "schema-child",
@@ -1125,7 +1136,7 @@ describe("workflow service policy integration", () => {
   });
 
   it("rejects unsafe metadata schemas before queueing top-level or child work", async () => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     const unsafeInput = `export const meta = {
       name: "unsafe-input",
@@ -1163,7 +1174,7 @@ describe("workflow service policy integration", () => {
   });
 
   it("cancels an executing nested child with its parent run", async () => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     const child = source(`return await agent("never");`, "cancel-child");
     const run = await test.start(
@@ -1191,12 +1202,10 @@ describe("workflow service policy integration", () => {
   });
 
   it("invalidates workflow reads for the origin thread on start, claim, and cancel", async () => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     const invalidationsFor = (threadId: string) =>
-      test.harness.experimental_rpcInvalidations.filter((tags) =>
-        tags?.includes(`runs:${threadId}`),
-      );
+      test.refreshes.filter((id) => id === threadId);
     const run = await test.start(
       source(`return await agent("never");`, "live-run"),
     );
@@ -1216,12 +1225,10 @@ describe("workflow service policy integration", () => {
   });
 
   it("invalidates workflow reads for phase and call progress, not only run lifecycle", async () => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     const invalidationCount = () =>
-      test.harness.experimental_rpcInvalidations.filter((tags) =>
-        tags?.includes("runs:origin"),
-      ).length;
+      test.refreshes.filter((id) => id === "origin").length;
     const run = await test.start(
       source(`phase("Review"); return await agent("one");`, "progress-run"),
     );
@@ -1247,7 +1254,7 @@ describe("workflow service policy integration", () => {
   });
 
   it("does not create or orphan a call when cancellation wins catalog or spawn", async () => {
-    const catalogBlocked = setup();
+    const catalogBlocked = await setup();
     harnesses.push(catalogBlocked.harness);
     let releaseCatalog: (() => void) | undefined;
     const catalogGate = new Promise<void>((resolve) => {
@@ -1286,7 +1293,7 @@ describe("workflow service policy integration", () => {
     catalogController.abort();
     await catalogWorker;
 
-    const spawnBlocked = setup();
+    const spawnBlocked = await setup();
     harnesses.push(spawnBlocked.harness);
     let releaseSpawn: ((value: { id: string }) => void) | undefined;
     const spawnGate = new Promise<{ id: string }>((resolve) => {
@@ -1322,7 +1329,7 @@ describe("workflow service policy integration", () => {
   });
 
   it("lets later parallel siblings execute live after an identity failure", async () => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     const run = await test.start(
       source(`
@@ -1350,7 +1357,7 @@ describe("workflow service policy integration", () => {
   });
 
   it("requires a terminal resume ancestor in the same environment", async () => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     const ancestor = await test.start(source(`return "ancestor";`));
     await expect(
@@ -1402,7 +1409,7 @@ describe("workflow service policy integration", () => {
   ])(
     "defers terminal structured cleanup until idle or a deadline: %j",
     async ({ valid, idle }) => {
-      const test = setup();
+      const test = await setup();
       harnesses.push(test.harness);
       const run = await test.start(
         source(
@@ -1458,7 +1465,7 @@ describe("workflow service policy integration", () => {
   );
 
   it("keeps quiet workers alive until the total run timeout", async () => {
-    const test = setup({
+    const test = await setup({
       ...DEFAULT_WORKFLOW_SETTINGS,
       totalRunTimeoutMs: 90_000,
     });
@@ -1505,7 +1512,7 @@ describe("workflow service policy integration", () => {
   });
 
   it("fails an archived worker once when its lifecycle event arrives", async () => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     const run = await test.start(source(`return await agent("work");`));
     const controller = new AbortController();
@@ -1530,7 +1537,7 @@ describe("workflow service policy integration", () => {
   });
 
   it("leaves clean shutdown state recoverable without a false notification", async () => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     const run = await test.start(source(`return await agent("restart");`));
     const firstController = new AbortController();
@@ -1556,7 +1563,7 @@ describe("workflow service policy integration", () => {
     expect(getRunRequired(test.db, run.id).status).toBe("queued");
     expect(test.harness.sdk.callsTo("threads.send")).toHaveLength(0);
 
-    const restarted = createWorkflowService(test.bb, test.db);
+    const restarted = createWorkflowService(test.context, test.db);
     test.harness.sdk.stub("threads.stop", (async () => ({
       ok: true,
     })) as never);
@@ -1572,7 +1579,7 @@ describe("workflow service policy integration", () => {
   });
 
   it("retries an unsent terminal notification after service restart", async () => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     const run = await test.start(source(`return "done";`, "retry-notice"));
     let attempted: (() => void) | undefined;
@@ -1602,7 +1609,7 @@ describe("workflow service policy integration", () => {
     test.harness.sdk.stub("threads.send", (async () => ({
       ok: true,
     })) as never);
-    const restarted = createWorkflowService(test.bb, test.db);
+    const restarted = createWorkflowService(test.context, test.db);
     test.db
       .prepare(
         `UPDATE workflow_runs SET notification_next_attempt_at = 0 WHERE id = ?`,
@@ -1626,7 +1633,7 @@ describe("workflow service policy integration", () => {
   it.each([1, 2])(
     "retries a transient origin lookup before execution check %s",
     async (failingCheck) => {
-      const test = setup();
+      const test = await setup();
       harnesses.push(test.harness);
       const run = await test.start(source('return await agent("work");'));
       let checks = 0;
@@ -1657,7 +1664,7 @@ describe("workflow service policy integration", () => {
   );
 
   it("discovers workers once and skips origins of backed-off notifications", async () => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     const run = await test.start(source('return "done";'));
     test.db
@@ -1702,7 +1709,7 @@ describe("workflow service policy integration", () => {
   });
 
   it("waits without claim transactions and wakes immediately for a new run", async () => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     const controller = new AbortController();
     vi.useFakeTimers();
@@ -1734,7 +1741,8 @@ describe("workflow service policy integration", () => {
   it.each(["settings", "completion", "cancellation"] as const)(
     "wakes queued runs when %s frees capacity",
     async (change) => {
-      const test = setup({ ...DEFAULT_WORKFLOW_SETTINGS, maxActiveRuns: 1 });
+      const settings = { ...DEFAULT_WORKFLOW_SETTINGS, maxActiveRuns: 1 };
+      const test = await setup(settings);
       harnesses.push(test.harness);
       const first = await test.start(source('return await agent("held");'));
       const second = await test.start(source('return "next";'));
@@ -1749,10 +1757,8 @@ describe("workflow service policy integration", () => {
         await vi.advanceTimersByTimeAsync(100);
         expect(getRunRequired(test.db, second.id).status).toBe("queued");
         if (change === "settings") {
-          test.service.updateSettings({
-            ...DEFAULT_WORKFLOW_SETTINGS,
-            maxActiveRuns: 2,
-          });
+          settings.maxActiveRuns = 2;
+          await vi.advanceTimersByTimeAsync(120_000);
         } else if (change === "completion") {
           test.service.onThreadIdle("child-1", "done");
         } else {
@@ -1772,7 +1778,7 @@ describe("workflow service policy integration", () => {
   );
 
   it("reconciles origins at startup without polling", async () => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     const run = await test.start(source(`return await agent("work");`));
     const originGets = () =>
@@ -1809,7 +1815,7 @@ describe("workflow service policy integration", () => {
   });
 
   it("keeps cleanup pending after stop fails and completes it after restart", async () => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     expiredRunWithWorkers(test.db, "stop-failure", ["worker-stop"]);
     test.harness.sdk.stub("threads.stop", async () => {
@@ -1832,7 +1838,7 @@ describe("workflow service policy integration", () => {
       await worker;
     }
     test.harness.sdk.stub("threads.stop", async () => ({ ok: true }));
-    const restarted = createWorkflowService(test.bb, test.db);
+    const restarted = createWorkflowService(test.context, test.db);
     const restartController = new AbortController();
     const restartWorker = restarted.runWorker(restartController.signal);
     try {
@@ -1844,7 +1850,7 @@ describe("workflow service policy integration", () => {
   });
 
   it("owns and archives every retry attempt before history expires", async () => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     const run = await test.start(source(`return await agent("retry");`));
     const controller = new AbortController();
@@ -1876,7 +1882,7 @@ describe("workflow service policy integration", () => {
   });
 
   function stubFailedWorker(
-    test: ReturnType<typeof setup>,
+    test: Awaited<ReturnType<typeof setup>>,
     state: {
       status: "error" | "active";
       queuedRetryReason: string | null;
@@ -1919,21 +1925,10 @@ describe("workflow service policy integration", () => {
         ] as never,
     );
     const providerRetry = state.providerRetry;
-    test.harness.sdk.stub("plugins.experimental_discoverRpc", async () =>
-      providerRetry === "absent"
-        ? []
-        : [
-            {
-              pluginId: "provider-retry",
-              displayName: "Provider retry",
-              method: "decision.get",
-            },
-          ],
-    );
-    test.harness.sdk.stub("plugins.callRpc", async () => {
+    test.readDecision.mockImplementation(async () => {
+      if (providerRetry === "absent") return "absent";
       decisionRead = true;
-      return providerRetry === "absent" ||
-        providerRetry.decidedRequestId === null
+      return providerRetry.decidedRequestId === null
         ? null
         : {
             requestId: providerRetry.decidedRequestId,
@@ -2030,7 +2025,7 @@ describe("workflow service policy integration", () => {
   ] as const)(
     "hands a failed worker's retry over when $name",
     async ({ thread, reRuns }) => {
-      const test = setup();
+      const test = await setup();
       harnesses.push(test.harness);
       const run = await test.start(source(`return await agent("retry");`));
       const controller = new AbortController();
@@ -2064,7 +2059,7 @@ describe("workflow service policy integration", () => {
   it.each(["attempts-exhausted", "beyond-maximum-wait", "pool-unavailable"])(
     "fails the call without a replacement when provider retry declined it as %s",
     async (declineReason) => {
-      const test = setup();
+      const test = await setup();
       harnesses.push(test.harness);
       const run = await test.start(source(`return await agent("retry");`));
       const controller = new AbortController();
@@ -2100,7 +2095,7 @@ describe("workflow service policy integration", () => {
   );
 
   it("waits for provider retry to decide on a failed worker before replacing it", async () => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     const run = await test.start(source(`return await agent("retry");`));
     const controller = new AbortController();
@@ -2118,9 +2113,7 @@ describe("workflow service policy integration", () => {
       stubFailedWorker(test, undecided);
       test.service.onThreadFailed("child-1", "HTTP 503: Service unavailable");
       await eventually(() =>
-        expect(
-          test.harness.sdk.callsTo("plugins.callRpc").length,
-        ).toBeGreaterThan(1),
+        expect(test.readDecision.mock.calls.length).toBeGreaterThan(1),
       );
       expect(getCall(test.db, run.id, 0)?.status).toBe("failed");
       expect(test.childCount()).toBe(1);
@@ -2148,7 +2141,7 @@ describe("workflow service policy integration", () => {
   });
 
   it("cancels in-flight work and retains history when the origin is archived", async () => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     const run = await test.start(source(`return await agent("work");`));
     const controller = new AbortController();
@@ -2172,7 +2165,7 @@ describe("workflow service policy integration", () => {
   });
 
   it("does not retire a discovered worker while its spawn response is pending", async () => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     let release = () => {};
     const gate = new Promise<void>((resolve) => {
@@ -2224,7 +2217,7 @@ describe("workflow service policy integration", () => {
   });
 
   it("does not retire a worker that attaches while cleanup archives an earlier one", async () => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     let releaseSpawn = () => {};
     const spawnGate = new Promise<void>((resolve) => {
@@ -2301,7 +2294,7 @@ describe("workflow service policy integration", () => {
   });
 
   it("still archives an orphaned worker listed behind a slow stop", async () => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     let releaseStop = () => {};
     const stopGate = new Promise<void>((resolve) => {
@@ -2348,7 +2341,7 @@ describe("workflow service policy integration", () => {
   });
 
   it("owns a worker returned after cancellation wins the spawn race", async () => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     let release = () => {};
     const gate = new Promise<void>((resolve) => {
@@ -2378,7 +2371,7 @@ describe("workflow service policy integration", () => {
   });
 
   it("recovers metadata ownership after a spawn response is lost and the service restarts", async () => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     const metadata = new Map<
       string,
@@ -2415,7 +2408,7 @@ describe("workflow service policy integration", () => {
       "threads.getPluginMetadata",
       async ({ threadId }: { threadId: string }) => metadata.get(threadId)!,
     );
-    const restarted = createWorkflowService(test.bb, test.db);
+    const restarted = createWorkflowService(test.context, test.db);
     const restartController = new AbortController();
     const restartWorker = restarted.runWorker(restartController.signal);
     try {
@@ -2436,7 +2429,7 @@ describe("workflow service policy integration", () => {
   it.each([true, false])(
     "handles a notification 409 with archived origin = %s",
     async (archived) => {
-      const test = setup();
+      const test = await setup();
       harnesses.push(test.harness);
       test.harness.sdk.stub("threads.send", async () => {
         if (archived) test.archiveOrigin();
@@ -2468,7 +2461,7 @@ describe("workflow service policy integration", () => {
   );
 
   it("permanently settles a missing-origin notification", async () => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     test.harness.sdk.stub("threads.send", (async () => {
       throw new experimental_BbHttpError({
@@ -2497,7 +2490,7 @@ describe("workflow service policy integration", () => {
   });
 
   it("archives worker threads before it deletes their expired run", async () => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     const expired = expiredRunWithWorkers(test.db, "sweep-archive", [
       "worker-a",
@@ -2516,7 +2509,7 @@ describe("workflow service policy integration", () => {
   });
 
   it("retains cleanup ownership after expired history is deleted and retries after restart", async () => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     const expired = expiredRunWithWorkers(test.db, "sweep-retry", [
       "worker-ok",
@@ -2538,7 +2531,7 @@ describe("workflow service policy integration", () => {
         .all(),
     ).toEqual([{ thread_id: "worker-broken" }]);
     test.allowArchive("worker-broken");
-    const restarted = createWorkflowService(test.bb, test.db);
+    const restarted = createWorkflowService(test.context, test.db);
     const restartController = new AbortController();
     const restartWorker = restarted.runWorker(restartController.signal);
     try {
@@ -2552,8 +2545,8 @@ describe("workflow service policy integration", () => {
     }
   });
 
-  it("deletes expired resume chains leaf-first across bounded batches", () => {
-    const test = setup();
+  it("deletes expired resume chains leaf-first across bounded batches", async () => {
+    const test = await setup();
     harnesses.push(test.harness);
     const settingsJson = JSON.stringify({
       ...DEFAULT_WORKFLOW_SETTINGS,
@@ -2610,8 +2603,8 @@ describe("workflow service policy integration", () => {
     ).toBe(50);
   });
 
-  it("keeps a resumed run's source while the resumed run's notification is pending", () => {
-    const test = setup();
+  it("keeps a resumed run's source while the resumed run's notification is pending", async () => {
+    const test = await setup();
     harnesses.push(test.harness);
     const settingsJson = JSON.stringify({
       ...DEFAULT_WORKFLOW_SETTINGS,
@@ -2673,7 +2666,7 @@ describe("workflow service policy integration", () => {
   });
 
   it("bounds UTF-8 notifications while preserving the stable run marker", async () => {
-    const test = setup();
+    const test = await setup();
     harnesses.push(test.harness);
     const run = await test.start(source("return null;", "unicode-notice"));
     const terminal = {

@@ -1,7 +1,11 @@
 import { getRelativeHostPath, joinHostPath } from "@bb/domain";
-import type { ExperimentalLiveFileTarget } from "@get-bb/plugin-sdk/app";
+import type { Client, Navigate } from "@get-bb/plugin";
 import { locateGitDiffRepoPath, type GitDiffRepo } from "../contract.js";
 import type { GitEnvironmentDetails } from "./queries.js";
+
+type LiveFileTarget = Parameters<
+  Client<typeof Navigate, "app">["openFilePreview"]
+>[0]["target"];
 
 type GitRepoLocation = Pick<GitDiffRepo, "label" | "rootPath">;
 
@@ -52,9 +56,7 @@ export function resolveGitFilePathRoot(args: {
   return args.workspacePath;
 }
 
-export function resolveGitFileTarget(
-  args: GitFileTargetArgs,
-): ExperimentalLiveFileTarget {
+export function resolveGitFileTarget(args: GitFileTargetArgs): LiveFileTarget {
   const location = locateGitFile(args);
   return location.kind === "workspace"
     ? {
@@ -67,13 +69,13 @@ export function resolveGitFileTarget(
 
 export function resolveGitFileTargetAtRef(
   args: GitFileTargetArgs & { ref: string },
-): ExperimentalLiveFileTarget | null {
+): LiveFileTarget | null {
   const location = locateGitFile(args);
   if (location.kind === "host") return null;
   return {
     kind: "workspace",
     environmentId: args.environmentId,
     path: location.path,
-    experimental_ref: args.ref,
+    ref: args.ref,
   };
 }

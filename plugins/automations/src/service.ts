@@ -1,5 +1,6 @@
+import * as v from "valibot";
 import { isAbsolute, join } from "node:path";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { Client, Projects } from "@get-bb/plugin";
 import { z } from "zod";
 import {
   createAutomation,
@@ -23,6 +24,7 @@ import {
 import { createAutomationId } from "./ids.js";
 import {
   providerRoutingForEnvironment,
+  type ProviderReads,
   resolvePermissionMode,
 } from "./provider-permissions.js";
 import { publishAutomationChange } from "./realtime.js";
@@ -50,7 +52,7 @@ import {
   type RunAutomationInput,
   type ScriptExecutionUpdate,
   type UpdateAutomationInput,
-} from "./rpc-types.js";
+} from "./schemas.js";
 import {
   computeInitialNextRunAt,
   computeNextScheduledTime,
@@ -64,24 +66,24 @@ import {
   readAutomationScript,
   writeInlineAutomationScript,
 } from "./script-files.js";
-import { errorMessage, executeAgentRun, executeScriptRun } from "./run.js";
+import {
+  errorMessage,
+  executeAgentRun,
+  executeScriptRun,
+  type AgentThreads,
+} from "./run.js";
 import type { ScriptRunScope } from "./script-runner.js";
 import {
   createScriptWorkingDirectoryResolver,
   projectPathForHost,
 } from "./working-directory.js";
 
-type ServiceApi = Pick<BbPluginApi, "realtime" | "log"> & {
-  server: Pick<
-    BbPluginApi["server"],
-    "loopbackBaseUrl" | "experimental_dataDir"
-  >;
-  sdk: {
-    system: { config(): Promise<{ primaryHostId: string | null }> };
-    projects: Pick<BbPluginApi["sdk"]["projects"], "get" | "list">;
-    providers: Pick<BbPluginApi["sdk"]["providers"], "list">;
-    threads: Pick<BbPluginApi["sdk"]["threads"], "get" | "send" | "spawn">;
-  };
+type ProjectReads = Pick<Client<typeof Projects>, "list" | "get">;
+export interface SystemReads {
+  config(): Promise<{ primaryHostId: string | null }>;
+}
+type ServiceApi = import("./run.js").ScriptRunApi & {
+  threads: Pick<AgentThreads, "get">;
 };
 
 export interface AutomationService {
@@ -156,7 +158,7 @@ async function assertNotRecursiveCreation(
       "Threads executing an automation run cannot create automations",
     );
   }
-  const thread = await bb.sdk.threads.get({ threadId: createdByThreadId });
+  const thread = await bb.threads.get(createdByThreadId);
   if (thread.originPluginId === "automations") {
     throw new Error("Automation-spawned threads cannot create automations");
   }
@@ -260,7 +262,7 @@ async function applyScriptExecutionUpdate(args: {
 }
 
 async function discardUncommittedScript(args: {
-  bb: Pick<ServiceApi, "log">;
+  bb: Pick<ServiceApi, "logger">;
   pluginDataDir: string;
   automationId: string;
   scriptFile: string | undefined;
@@ -273,7 +275,7 @@ async function discardUncommittedScript(args: {
       scriptFile: args.scriptFile,
     });
   } catch (error) {
-    args.bb.log.warn(
+    args.bb.logger.warn(
       `Failed to discard uncommitted script for automation ${args.automationId}: ${errorMessage(error)}`,
     );
   }
@@ -351,7 +353,7 @@ function requireCanonicalAutomationForWrite(
 }
 
 function toStoredAutomationReadResult(
-  bb: Pick<ServiceApi, "log">,
+  bb: Pick<ServiceApi, "logger">,
   pluginDataDir: string,
   row: AutomationRow,
 ): AutomationReadResult {
@@ -360,7 +362,7 @@ function toStoredAutomationReadResult(
     return withStoredScriptPath(pluginDataDir, decoded.automation);
   }
   if (decoded.automation.problem === "invalid-stored-data") {
-    bb.log.warn(
+    bb.logger.warn(
       `Malformed stored automation ${row.id}: ${decoded.error.message}`,
     );
   }
@@ -368,20 +370,21 @@ function toStoredAutomationReadResult(
 }
 
 async function resolveWorkingDirectoryForDisplay(args: {
-  bb: Pick<ServiceApi, "log" | "sdk">;
+  system: SystemReads;
+  bb: Pick<ServiceApi, "logger" | "projects">;
   pluginDataDir: string;
   automation: AutomationResponse;
   workingDirectory: AutomationScriptWorkingDirectory;
 }): Promise<string | null> {
   try {
     const resolve = createScriptWorkingDirectoryResolver({
-      sdk: args.bb.sdk,
+      projects: args.bb.projects,
       pluginDataDir: args.pluginDataDir,
-      serverHostId: (await args.bb.sdk.system.config()).primaryHostId,
+      serverHostId: (await args.system.config()).primaryHostId,
     });
     return await resolve(args.automation.projectId, args.workingDirectory);
   } catch (error) {
-    args.bb.log.warn(
+    args.bb.logger.warn(
       `Failed to resolve working directory for automation ${args.automation.id}: ${errorMessage(error)}`,
     );
     return null;
@@ -389,7 +392,8 @@ async function resolveWorkingDirectoryForDisplay(args: {
 }
 
 async function withResolvedWorkingDirectory(args: {
-  bb: Pick<ServiceApi, "log" | "sdk">;
+  system: SystemReads;
+  bb: Pick<ServiceApi, "logger" | "projects">;
   pluginDataDir: string;
   automation: AutomationResponse;
 }): Promise<AutomationDetailResponse> {
@@ -401,6 +405,7 @@ async function withResolvedWorkingDirectory(args: {
     execution: {
       ...execution,
       resolvedWorkingDirectory: await resolveWorkingDirectoryForDisplay({
+        system: args.system,
         bb: args.bb,
         pluginDataDir: args.pluginDataDir,
         automation,
@@ -411,7 +416,8 @@ async function withResolvedWorkingDirectory(args: {
 }
 
 async function toEditableAutomationResponse(args: {
-  bb: Pick<ServiceApi, "log" | "sdk">;
+  system: SystemReads;
+  bb: Pick<ServiceApi, "logger" | "projects">;
   pluginDataDir: string;
   automation: AutomationResponse;
 }): Promise<AutomationDetailResponse> {
@@ -435,7 +441,8 @@ async function toEditableAutomationResponse(args: {
 }
 
 async function toEditableAutomationReadResult(args: {
-  bb: Pick<ServiceApi, "log" | "sdk">;
+  system: SystemReads;
+  bb: Pick<ServiceApi, "logger" | "projects">;
   pluginDataDir: string;
   row: AutomationRow;
 }): Promise<AutomationDetailReadResult> {
@@ -446,6 +453,7 @@ async function toEditableAutomationReadResult(args: {
   );
   if ("problem" in automation) return automation;
   return toEditableAutomationResponse({
+    system: args.system,
     bb: args.bb,
     pluginDataDir: args.pluginDataDir,
     automation,
@@ -453,7 +461,7 @@ async function toEditableAutomationReadResult(args: {
 }
 
 async function cleanupSupersededScript(args: {
-  bb: Pick<ServiceApi, "log">;
+  bb: Pick<ServiceApi, "logger">;
   pluginDataDir: string;
   automationId: string;
   previous: AutomationExecution;
@@ -480,7 +488,7 @@ async function cleanupSupersededScript(args: {
       });
     }
   } catch (error) {
-    args.bb.log.warn(
+    args.bb.logger.warn(
       `Failed to remove superseded script for automation ${args.automationId}: ${errorMessage(error)}`,
     );
   }
@@ -546,11 +554,12 @@ function parseRunCursor(
 }
 
 async function projectNameById(
-  bb: Pick<ServiceApi, "sdk" | "log">,
+  bb: Pick<ServiceApi, "logger">,
+  area: ProjectReads,
 ): Promise<Map<string, string>> {
   try {
     const projects = projectSummaryListSchema.parse(
-      await bb.sdk.projects.list({ includePersonal: true }),
+      await area.list({ includePersonal: true }),
     );
     return new Map(
       projects
@@ -561,7 +570,7 @@ async function projectNameById(
         .map((project) => [project.id, project.name ?? project.id]),
     );
   } catch (error) {
-    bb.log.warn(
+    bb.logger.warn(
       `Failed to list projects for automations overview: ${errorMessage(error)}`,
     );
     return new Map();
@@ -585,13 +594,11 @@ const projectSummarySchema = z
 const projectSummaryListSchema = z.array(projectSummarySchema);
 
 async function requireProjectAvailable(
-  bb: Pick<ServiceApi, "sdk">,
+  projects: ProjectReads,
   projectId: string,
 ): Promise<z.infer<typeof projectAvailableSchema>> {
   try {
-    return projectAvailableSchema.parse(
-      await bb.sdk.projects.get({ projectId }),
-    );
+    return projectAvailableSchema.parse(await projects.get(projectId));
   } catch (error) {
     throw new Error(
       `Project ${projectId} is not available: ${errorMessage(error)}`,
@@ -614,7 +621,11 @@ function defaultScriptWorkingDirectory(
 }
 
 export function createAutomationService(args: {
+  system: SystemReads;
+  projects: ProjectReads;
+  providers: ProviderReads;
   bb: ServiceApi;
+  threads: AgentThreads;
   db: Db;
   pluginDataDir: string;
   scriptRuns: ScriptRunScope;
@@ -623,7 +634,7 @@ export function createAutomationService(args: {
 
   return {
     async overview() {
-      const projects = await projectNameById(bb);
+      const projects = await projectNameById(bb, args.projects);
       const automations: AutomationsOverviewResponse["automations"] = [];
       for (const row of listAllAutomations(db)) {
         const projectName = projects.get(row.projectId);
@@ -636,7 +647,7 @@ export function createAutomationService(args: {
           },
         });
       }
-      return automationsOverviewResponseSchema.parse({ automations });
+      return v.parse(automationsOverviewResponseSchema, { automations });
     },
 
     list(input) {
@@ -651,6 +662,7 @@ export function createAutomationService(args: {
 
     get(input) {
       return toEditableAutomationReadResult({
+        system: args.system,
         bb,
         pluginDataDir,
         row: requireProjectAutomation(db, input),
@@ -658,13 +670,16 @@ export function createAutomationService(args: {
     },
 
     async create(payload) {
-      const project = await requireProjectAvailable(bb, payload.projectId);
+      const project = await requireProjectAvailable(
+        args.projects,
+        payload.projectId,
+      );
       const now = Date.now();
       validateTrigger(payload.trigger, now);
       await assertNotRecursiveCreation(bb, db, payload.createdByThreadId);
       if (payload.execution.mode === "agent") {
         await resolvePermissionMode(
-          bb,
+          args.providers,
           payload.execution.providerId,
           payload.execution.permissionMode,
           providerRoutingForEnvironment(payload.execution.environment),
@@ -680,7 +695,7 @@ export function createAutomationService(args: {
           payload.execution.workingDirectory === undefined
             ? defaultScriptWorkingDirectory(
                 project,
-                (await bb.sdk.system.config()).primaryHostId,
+                (await args.system.config()).primaryHostId,
               )
             : AUTOMATION_STORAGE_WORKING_DIRECTORY,
       });
@@ -713,6 +728,7 @@ export function createAutomationService(args: {
       }
       publishAutomationChange(bb, payload.projectId, "automations-changed");
       return withResolvedWorkingDirectory({
+        system: args.system,
         bb,
         pluginDataDir,
         automation: toStoredAutomationResponse(pluginDataDir, created),
@@ -720,7 +736,10 @@ export function createAutomationService(args: {
     },
 
     async update(input) {
-      const project = await requireProjectAvailable(bb, input.projectId);
+      const project = await requireProjectAvailable(
+        args.projects,
+        input.projectId,
+      );
       const current = requireProjectAutomation(db, input);
       const currentAutomation = decodeAutomationRow(current).automation;
       if (
@@ -757,7 +776,7 @@ export function createAutomationService(args: {
       if (input.execution !== undefined) {
         if (input.execution.mode === "agent") {
           await resolvePermissionMode(
-            bb,
+            args.providers,
             input.execution.providerId,
             input.execution.permissionMode,
             providerRoutingForEnvironment(input.execution.environment),
@@ -774,7 +793,7 @@ export function createAutomationService(args: {
                   input.execution.workingDirectory === undefined
                 ? defaultScriptWorkingDirectory(
                     project,
-                    (await bb.sdk.system.config()).primaryHostId,
+                    (await args.system.config()).primaryHostId,
                   )
                 : AUTOMATION_STORAGE_WORKING_DIRECTORY,
         });
@@ -792,7 +811,7 @@ export function createAutomationService(args: {
           input.agent.target?.type === "environment"
         ) {
           await resolvePermissionMode(
-            bb,
+            args.providers,
             updatedExecution.providerId,
             updatedExecution.permissionMode,
             providerRoutingForEnvironment(updatedExecution.environment),
@@ -858,6 +877,7 @@ export function createAutomationService(args: {
       }
       publishAutomationChange(bb, input.projectId, "automations-changed");
       return withResolvedWorkingDirectory({
+        system: args.system,
         bb,
         pluginDataDir,
         automation: toStoredAutomationResponse(pluginDataDir, updated),
@@ -943,6 +963,7 @@ export function createAutomationService(args: {
           try {
             if (execution.mode === "agent") {
               await executeAgentRun(bb, db, {
+                threads: args.threads,
                 automation,
                 run,
                 execution,
@@ -957,15 +978,15 @@ export function createAutomationService(args: {
                 onFailure: closeFailedRun,
                 scriptRuns,
                 resolveWorkingDirectory: createScriptWorkingDirectoryResolver({
-                  sdk: bb.sdk,
+                  projects: bb.projects,
                   pluginDataDir,
-                  serverHostId: (await bb.sdk.system.config()).primaryHostId,
+                  serverHostId: (await args.system.config()).primaryHostId,
                 }),
               });
             }
           } catch (error) {
             closeFailedRun(error);
-            bb.log.error(
+            bb.logger.error(
               `Manual automation run ${run.id} failed unexpectedly: ${errorMessage(error)}`,
             );
             publishAutomationChange(bb, input.projectId, [
@@ -989,7 +1010,7 @@ export function createAutomationService(args: {
       const hasMore = runs.length > limit;
       const page = hasMore ? runs.slice(0, limit) : runs;
       const last = page[page.length - 1];
-      return automationRunListResponseSchema.parse({
+      return v.parse(automationRunListResponseSchema, {
         runs: page.map(toAutomationRunResponse),
         nextCursor:
           hasMore && last ? encodeRunCursor(last.startedAt, last.id) : null,

@@ -1,25 +1,40 @@
+import {
+  Composer,
+  Hosts,
+  Navigate,
+  Providers,
+  Shell,
+  System,
+} from "@get-bb/plugin";
+import { definePlugin } from "@get-bb/plugin/app";
+import { Skills } from "@get-bb/plugin/experimental";
 import { Button } from "@bb/shared-ui/button";
 import { PROJECT_LIST_ACTION_BUTTON_CLASS } from "@bb/shared-ui/sidebar-row-classes";
 import { cn } from "@bb/shared-ui/lib/utils";
-import {
-  definePluginApp,
-  experimental_lazy,
-  UrlLink,
-  type PluginNavPanelProps,
-} from "@get-bb/plugin-sdk/app";
-import { MY_SKILLS, PANEL_PATH, parseSkillsPage } from "./routes";
+import { lazy } from "@get-bb/plugin/experimental-ui";
+import { UrlLink, type NavPanelProps } from "@get-bb/plugin/ui";
+import { SkillsScreen, SkillsView } from "./contract";
+import { MY_SKILLS, PANEL_PATH } from "./routes";
+import { useSkillsPage } from "./use-skills-page";
 import { useSkillsPageTitle } from "./page-title";
 
-const SkillsPanel = experimental_lazy(() => import("./panel"));
+const SkillsPanel = lazy(() => import("./panel"));
 
-function SkillsSidebar({ subPath }: PluginNavPanelProps) {
-  const { kind } = parseSkillsPage(subPath);
+function SkillsSidebar({ subPath }: NavPanelProps) {
+  const {
+    page: { kind },
+    marketplace,
+  } = useSkillsPage(subPath);
   const pages = [
-    {
-      label: "Browse skills",
-      subPath: "",
-      active: kind === "browse" || kind === "registry",
-    },
+    ...(marketplace
+      ? [
+          {
+            label: "Browse skills",
+            subPath: "",
+            active: kind === "browse" || kind === "registry",
+          },
+        ]
+      : []),
     {
       label: "My skills",
       subPath: "/" + MY_SKILLS,
@@ -54,14 +69,33 @@ function SkillsSidebar({ subPath }: PluginNavPanelProps) {
   );
 }
 
-export default definePluginApp((app) => {
-  app.slots.navPanel({
-    id: "library",
-    path: PANEL_PATH,
-    title: "Skills",
-    icon: "Zap",
-    component: SkillsPanel,
-    experimental_usePageTitle: useSkillsPageTitle,
-    experimental_sidebar: SkillsSidebar,
-  });
+export default definePlugin({
+  inject: [
+    System,
+    Hosts,
+    Providers,
+    Shell,
+    Composer,
+    Navigate,
+    Skills,
+    SkillsScreen,
+  ],
+  provides: [SkillsView],
+  apply(ctx) {
+    const open = (subPath: string) =>
+      ctx.navigate.toPluginPanel(PANEL_PATH, { subPath });
+    ctx.provide(SkillsView, {
+      openRegistrySkill: (id) => open("registry/" + id),
+      openSkill: (id) => open("skill/" + id),
+    });
+    ctx.shell.navPanel.add({
+      id: "library",
+      path: PANEL_PATH,
+      title: "Skills",
+      icon: "Zap",
+      component: SkillsPanel,
+      usePageTitle: useSkillsPageTitle,
+      sidebar: SkillsSidebar,
+    });
+  },
 });

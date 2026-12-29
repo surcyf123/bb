@@ -1,4 +1,4 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { AgentConfigurationContext } from "@get-bb/plugin/server";
 import type { Scope } from "./access.js";
 import { TOKEN_HEADER } from "./tokens.js";
 import type { SessionTokens } from "./tokens.js";
@@ -13,11 +13,8 @@ export interface NativeMcpOptions {
   hasConnectionFor(scope: Scope): boolean;
 }
 
-export function contributeNativeMcpServer(
-  bb: BbPluginApi,
-  options: NativeMcpOptions,
-): void {
-  bb.agents.experimental_contributeMcpServers((context) => {
+export function nativeMcpServer(options: NativeMcpOptions) {
+  return (context: AgentConfigurationContext) => {
     const scope: Scope = {
       threadId: context.thread.id,
       projectId: context.project.id,
@@ -37,5 +34,5 @@ export function contributeNativeMcpServer(
         },
       },
     ];
-  });
+  };
 }

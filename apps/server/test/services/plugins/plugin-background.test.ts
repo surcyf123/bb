@@ -1,4 +1,5 @@
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { mkdtemp, mkdir, rm, writeFile, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CronExpressionParser } from "cron-parser";
@@ -13,7 +14,7 @@ import {
 } from "@bb/db";
 import { createMigratedConnection } from "@bb/db/testing";
 import type { Logger } from "@bb/logger";
-import { createAiServiceRegistry } from "../../../src/services/ai/ai-service-registry.js";
+import { createAiServices } from "../../../src/services/ai/ai-services.js";
 import {
   createPluginService,
   type PluginService,
@@ -82,7 +83,7 @@ describe("plugin background services", () => {
     db = createMigratedConnection();
     workDir = await mkdtemp(join(tmpdir(), "bb-plugin-bg-test-"));
     service = createPluginService({
-      aiServices: createAiServiceRegistry(),
+      aiServices: createAiServices({ changed: () => {} }),
       telemetry: createNoopTelemetryService(),
       db,
       hub: {
@@ -104,6 +105,78 @@ describe("plugin background services", () => {
   afterEach(async () => {
     await service.stop();
     await rm(workDir, { recursive: true, force: true });
+  });
+
+  it("supervises injected attempts through cleanup and cancels a live cron run on disable", async () => {
+    const modules = join(workDir, "node_modules", "@get-bb");
+    await mkdir(modules, { recursive: true });
+    await symlink(
+      fileURLToPath(
+        new URL("../../../node_modules/@get-bb/plugin-sdk", import.meta.url),
+      ),
+      join(modules, "plugin-sdk"),
+      "junction",
+    );
+    const trace: string[] = [];
+    globals.__bgTrace = trace;
+    try {
+      const rootDir = await writePlugin(workDir, {
+        name: "bb-plugin-scoped",
+        serverSource: `
+          import {definePlugin,background} from "@get-bb/plugin-sdk/next";
+          export default definePlugin({
+            inject:{jobs:background},
+            apply(ctx){
+              const trace=globalThis.__bgTrace;
+              let count=0;
+              ctx.effect(()=>()=>{trace.push("plugin stop")});
+              ctx.jobs.service("sync",async run=>{
+                const n=++count;
+                trace.push("start "+n);
+                run.effect(()=>async()=>{
+                  await new Promise(resolve=>setTimeout(resolve,5));
+                  trace.push(run.signal.aborted?"stop "+n:"leaked");
+                });
+                if(n===1)throw new Error("restart");
+                await run.sleep();
+              });
+              ctx.jobs.schedule("tick","*/5 * * * *",async run=>{
+                trace.push("tick");
+                run.effect(()=>()=>{trace.push("tick stop")});
+                await run.sleep(60000);
+              });
+            },
+          });
+        `,
+      });
+      expect(await service.installPath(rootDir)).toMatchObject({
+        status: "running",
+      });
+      await vi.waitFor(() =>
+        expect(trace).toEqual(["start 1", "stop 1", "start 2"]),
+      );
+      expect(service.list().find((p) => p.id === "scoped")).toMatchObject({
+        context: { requires: ["@bb/background"], missing: [] },
+        services: [{ name: "sync", state: "running" }],
+        schedules: [{ name: "tick", cron: "*/5 * * * *" }],
+      });
+      for (let i = 0; i < 2; i++) {
+        setNextRunAt(db, "scoped", "tick", Date.now() - 60_000);
+        await sweepSchedules(db, service, Date.now());
+      }
+      expect(trace.slice(3)).toEqual(["tick"]);
+      await service.setEnabled("scoped", false);
+      expect(trace.slice(4).sort()).toEqual([
+        "plugin stop",
+        "stop 2",
+        "tick stop",
+      ]);
+      expect(trace.indexOf("stop 2")).toBeLessThan(
+        trace.indexOf("plugin stop"),
+      );
+    } finally {
+      delete globals.__bgTrace;
+    }
   });
 
   it("starts services after load and aborts them on reload", async () => {
@@ -205,7 +278,7 @@ describe("plugin background services", () => {
     }));
     const interruptPluginInteractions = vi.fn(() => []);
     const local = createPluginService({
-      aiServices: createAiServiceRegistry(),
+      aiServices: createAiServices({ changed: () => {} }),
       telemetry: createNoopTelemetryService(),
       db,
       hub: {
@@ -269,7 +342,7 @@ describe("plugin background services", () => {
 
   it("serializes concurrent reloads so a slow-stopping service never double-starts", async () => {
     const local = createPluginService({
-      aiServices: createAiServiceRegistry(),
+      aiServices: createAiServices({ changed: () => {} }),
       telemetry: createNoopTelemetryService(),
       db,
       hub: {
@@ -563,7 +636,7 @@ describe("plugin schedules", () => {
     db = createMigratedConnection();
     workDir = await mkdtemp(join(tmpdir(), "bb-plugin-sched-test-"));
     service = createPluginService({
-      aiServices: createAiServiceRegistry(),
+      aiServices: createAiServices({ changed: () => {} }),
       telemetry: createNoopTelemetryService(),
       db,
       hub: {

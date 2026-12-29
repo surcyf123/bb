@@ -4,6 +4,7 @@ import { events, threadPurges, threads } from "../schema.js";
 import { forgetLatestThreadSequence } from "./latest-thread-sequences.js";
 
 const THREAD_PURGE_BATCHED_TABLES = [
+  "thread_timeline_rows",
   "thread_search_segments",
   "prompt_history_entries",
   "project_attachment_threads",

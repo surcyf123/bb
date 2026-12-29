@@ -2,14 +2,15 @@
 import {
   experimental_makeActionContext,
   experimental_makePanelController,
-} from "@get-bb/plugin-sdk/testing";
+} from "@get-bb/plugin/testing";
 
 import { expect, it, vi } from "vitest";
-import { loadPluginApp } from "@get-bb/plugin-sdk/testing/app";
-
-const app = await loadPluginApp(() => import("./app.js"));
+import { gitApp as app } from "./ui/test-thread-context.js";
 
 it("registers the Diff tab, Info rows and sections, the worktrees and changed files items, and the Commit header action", () => {
+  expect(app).toMatchObject({
+    appSlots: [{ kind: "outlet", id: "diff-actions", mode: "list" }],
+  });
   expect(app.tabs).toMatchObject([
     {
       id: "diff",

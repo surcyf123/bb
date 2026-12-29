@@ -1,7 +1,7 @@
-import type { PluginProviderDeclaration } from "@get-bb/plugin-sdk";
 import { PI_NATIVE_ROOTS_DECLARATION } from "./native-roots.js";
+import type { ProviderDeclaration } from "@get-bb/plugin/server";
 
-export function piProviderDeclaration(): PluginProviderDeclaration {
+export function piProviderDeclaration(): ProviderDeclaration {
   return {
     id: "pi",
     displayName: "Pi",

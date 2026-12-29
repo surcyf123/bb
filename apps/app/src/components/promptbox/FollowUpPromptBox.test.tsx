@@ -19,6 +19,8 @@ import {
   FollowUpPromptBox,
   type FollowUpSubmitMode,
 } from "@/components/promptbox/FollowUpPromptBox";
+import { PromptStackCard } from "@/components/promptbox/banner/PromptStackCard";
+import { QUEUED_MESSAGES_COLLAPSED_HEIGHT } from "@/components/promptbox/banner/queued-messages-layout";
 import { composerDraftStore } from "@/test/fixtures/composer-draft";
 import { makePluginRegistrationSet } from "@/test/fixtures/plugins";
 import { createInertScrollPositionKeeper } from "@/test/scroll-position-keeper";
@@ -39,6 +41,8 @@ let resizeObserverCallback: ResizeObserverCallback | null = null;
 
 vi.mock("@/components/ui/bottom-anchored-scroll-body.js", () => ({
   useBottomAnchoredScroll: () => ({
+    getScrollElement: () =>
+      document.querySelector("[data-page-scroll-viewport]"),
     isAtBottom: false,
     scrollToBottom: mocks.scrollToBottom,
     scrollElementIntoView: vi.fn(),
@@ -262,8 +266,10 @@ vi.mock("@/views/thread-detail/ThreadTimelineScrollToBottomButton", () => ({
   ThreadTimelineScrollToBottomButton: () => null,
 }));
 
-vi.mock("@/components/thread/timeline", () => ({
-  ThreadContextWindowIndicator: () => null,
+vi.mock("@/components/thread/timeline", async () => ({
+  ThreadContextWindowIndicator: (
+    await import("@/components/thread/timeline/ThreadContextWindowIndicator")
+  ).ThreadContextWindowIndicator,
 }));
 
 function createFollowUpPromptBoxProps(
@@ -353,6 +359,66 @@ beforeEach(() => {
 });
 
 describe("FollowUpPromptBox", () => {
+  it("distinguishes retained context usage from the next-turn model", () => {
+    const props = createFollowUpPromptBoxProps({ kind: "ready" });
+    const usage = {
+      usedTokens: 68_000,
+      modelContextWindow: 200_000,
+      estimated: false,
+    };
+    const model = {
+      ...props.execution.model,
+      active: { model: "model-a" },
+      selected: "model-a",
+      options: [{ value: "model-a", label: "Catalog Model A" }],
+      moreOptions: [{ value: "model-b", label: "Catalog Model B" }],
+    };
+    const { rerender } = render(
+      <FollowUpPromptBox
+        {...props}
+        execution={{ ...props.execution, model }}
+        contextWindowUsage={usage}
+      />,
+    );
+
+    const nextExecution = {
+      ...props.execution,
+      model: { ...model, selected: "model-b" },
+    };
+    rerender(
+      <FollowUpPromptBox
+        {...props}
+        execution={nextExecution}
+        contextWindowUsage={usage}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /34% used/ }));
+
+    expect(screen.getByText("34% used")).toBeTruthy();
+    expect(screen.getByText(/200k tokens/)).toBeTruthy();
+    expect
+      .soft(screen.queryByText("Last reported context window"))
+      .not.toBeNull();
+    expect.soft(screen.queryByText("Catalog Model B")).not.toBeNull();
+    expect(screen.queryByText("Catalog Model A")).toBeNull();
+
+    rerender(
+      <FollowUpPromptBox
+        {...props}
+        execution={nextExecution}
+        contextWindowUsage={{
+          ...usage,
+          modelContextWindow: 380_000,
+          estimated: true,
+        }}
+      />,
+    );
+    expect(screen.getByText("18% used")).toBeTruthy();
+    expect(screen.getByText(/380k tokens/)).toBeTruthy();
+    expect.soft(screen.queryByText("Last estimated context")).not.toBeNull();
+    expect.soft(screen.queryByText("Catalog Model B")).not.toBeNull();
+  });
+
   it.each([
     { height: 24, expectedMinHeight: 79 },
     { height: 35, expectedMinHeight: 68 },
@@ -402,6 +468,50 @@ describe("FollowUpPromptBox", () => {
     },
   );
 
+  it("keeps the editor anchored while the attached queue opens and closes", () => {
+    render(
+      <FollowUpPromptBox
+        {...createFollowUpPromptBoxProps({ kind: "queue", onStop: vi.fn() })}
+        stack={
+          <PromptStackCard
+            ariaLabel="Queue"
+            collapsedHeight={QUEUED_MESSAGES_COLLAPSED_HEIGHT}
+          >
+            Queue
+          </PromptStackCard>
+        }
+      />,
+    );
+    const queue = screen.getByRole("region", { name: "Queue" });
+    const stack = queue.parentElement;
+    if (!stack) throw new Error("Expected measured composer stack");
+
+    for (const [height, stackHeight, expected] of [
+      [44, 24, "79"],
+      [73, 53, "79"],
+      [102, 82, "79"],
+      [102, 125, "68"],
+      [44, 24, "79"],
+    ] as const) {
+      Object.defineProperty(queue, "offsetHeight", {
+        configurable: true,
+        value: height,
+      });
+      act(() => {
+        resizeObserverCallback?.(
+          [
+            {
+              target: stack,
+              borderBoxSize: [{ blockSize: stackHeight }],
+            } as unknown as ResizeObserverEntry,
+          ],
+          {} as ResizeObserver,
+        );
+      });
+      expect(screen.getByTestId("prompt-box").dataset.minHeight).toBe(expected);
+    }
+  });
+
   it("includes expanding plugin banners in measured stack compensation", () => {
     setPluginSlotRegistrations(
       "measured-banner",
@@ -427,6 +537,7 @@ describe("FollowUpPromptBox", () => {
     render(
       <FollowUpPromptBox
         {...props}
+        leadingBanner={<div>Turn failed</div>}
         stack={<></>}
         pluginComposerHost={{
           scope: {
@@ -456,6 +567,9 @@ describe("FollowUpPromptBox", () => {
       .getByText("Expandable plugin banner")
       .closest("[data-bb-plugin-root]")?.parentElement;
     if (!stackElement) throw new Error("Expected measured composer stack");
+    expect(stackElement.firstElementChild).toBe(
+      screen.getByText("Turn failed"),
+    );
     Object.defineProperty(stackElement, "offsetHeight", {
       configurable: true,
       value: 24,
@@ -1041,6 +1155,57 @@ describe("FollowUpPromptBox", () => {
     }
   });
 
+  it.each([
+    ["link", "pointerUp"],
+    ["button", "pointerUp"],
+    ["button", "pointerCancel"],
+  ] as const)(
+    "holds the composer layout during a timeline %s press until %s",
+    (role, release) => {
+      vi.useFakeTimers();
+      try {
+        const props = createFollowUpPromptBoxProps({ kind: "ready" });
+        render(
+          <div data-page-scroll-viewport="">
+            <div data-timeline-row-list="top-level">
+              <div data-message-column="assistant">
+                <a href="file:///workspace/src/config.ts">src/config.ts</a>
+              </div>
+              <button type="button">
+                <span>Copy code</span>
+              </button>
+            </div>
+            <FollowUpPromptBox {...props} />
+          </div>,
+        );
+        const input = screen.getByRole("textbox", { name: "Follow-up prompt" });
+        const control =
+          role === "link"
+            ? screen.getByRole("link")
+            : screen.getByRole("button", { name: "Copy code" });
+        const box = screen.getByTestId("prompt-box");
+        act(() => input.focus());
+        fireEvent.pointerDown(control.firstElementChild ?? control, {
+          button: 0,
+          pointerType: "mouse",
+        });
+        act(() => control.focus());
+        act(() => {
+          vi.advanceTimersByTime(80);
+        });
+        expect(box.getAttribute("data-compact-when")).toBeNull();
+
+        fireEvent[release](control);
+        act(() => {
+          vi.advanceTimersByTime(40);
+        });
+        expect(box.getAttribute("data-compact-when")).toBe("narrow");
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("stays expanded during a timeline gesture and collapses when focus leaves", async () => {
     mocks.isCompactViewport = true;
     render(
@@ -1105,6 +1270,38 @@ describe("FollowUpPromptBox", () => {
         screen.getByTestId("prompt-box").getAttribute("data-compact"),
       ).toBe("true"),
     );
+  });
+
+  it("defers collapse until the changed-files button above the editor is released", () => {
+    mocks.isCompactViewport = true;
+    vi.useFakeTimers();
+    try {
+      render(
+        <FollowUpPromptBox
+          {...createFollowUpPromptBoxProps({ kind: "ready" })}
+          stack={<button type="button">Changed files</button>}
+        />,
+      );
+      const input = screen.getByRole("textbox", { name: "Follow-up prompt" });
+      const button = screen.getByRole("button", { name: "Changed files" });
+      const box = screen.getByTestId("prompt-box");
+
+      act(() => input.focus());
+      fireEvent.pointerDown(button, { button: 0, pointerType: "mouse" });
+      act(() => button.focus());
+      act(() => {
+        vi.advanceTimersByTime(80);
+      });
+      expect(box.getAttribute("data-compact")).toBe("false");
+
+      fireEvent.pointerUp(button);
+      act(() => {
+        vi.advanceTimersByTime(40);
+      });
+      expect(box.getAttribute("data-compact")).toBe("true");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("stays expanded while a composer overlay trigger is held", () => {

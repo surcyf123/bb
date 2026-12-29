@@ -1,11 +1,11 @@
 import {
   type DeltaPresentation,
-  experimental_presentationDetail as presentationDetail,
-  experimental_presentationFileName as presentationFileName,
-  experimental_presentationTitle as presentationTitle,
-  experimental_toolPresentation as toolPresentation,
-  experimental_withTitle as withTitle,
-} from "@get-bb/plugin-sdk/provider-bridge";
+  presentationDetail,
+  presentationFileName,
+  presentationTitle,
+  toolPresentation,
+  withTitle,
+} from "@get-bb/plugin/provider-bridge";
 
 const SHELL_WRAPPER_PATTERN =
   /^(?:\S*\/)?(?:sh|bash|zsh)\s+(?:-lc|-c)\s+([\s\S]+)$/;
@@ -31,6 +31,11 @@ function unwrapShellCommand(command: string): string {
 export const AGENT_MESSAGE_PRESENTATION: DeltaPresentation = {
   label: { pending: "Responding", completed: "Responded" },
   icon: { glyph: "MessageSquare" },
+};
+
+export const SLEEP_PRESENTATION: DeltaPresentation = {
+  label: { pending: "Sleeping", completed: "Woke up" },
+  icon: { glyph: "Clock" },
 };
 
 export const PLAN_PRESENTATION: DeltaPresentation = {

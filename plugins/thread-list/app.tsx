@@ -1,7 +1,16 @@
 import {
-  definePluginApp,
-  type PluginThreadListProps,
-} from "@get-bb/plugin-sdk/app";
+  Composer,
+  Environments,
+  Hosts,
+  Navigate,
+  Projects,
+  Threads,
+  ThreadsView,
+} from "@get-bb/plugin";
+import { definePlugin } from "@get-bb/plugin/app";
+import { ThreadSections } from "@get-bb/plugin/experimental";
+import type { ThreadListProps } from "@get-bb/plugin/ui";
+import { Layout } from "./shared/layout.js";
 import { CompactViewportOverrideProvider } from "@/components/ui/hooks/use-compact-viewport";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { PreferencesSync } from "./app/preferences/PreferencesSync.js";
@@ -15,11 +24,11 @@ function ThreadList({
   activeThreadId,
   isCompactViewport,
   onNavigate,
-  experimental_scrollElement,
-}: PluginThreadListProps) {
+  scrollElement,
+}: ThreadListProps) {
   return (
     <CompactViewportOverrideProvider isCompactViewport={isCompactViewport}>
-      <SidebarScrollAreaProvider scrollElement={experimental_scrollElement}>
+      <SidebarScrollAreaProvider scrollElement={scrollElement}>
         <TooltipProvider>
           <PreferencesSync />
           <ThreadListReveal />
@@ -40,13 +49,26 @@ function ThreadListReveal() {
   return null;
 }
 
-export default definePluginApp((app) => {
-  app.slots.experimental_threadList({
-    id: "thread-list",
-    title: "Thread list",
-    description:
-      "Pinned threads, custom sections, projects, machines, and nested threads.",
-    component: ThreadList,
-  });
-  app.slots.experimental_threadAction(moveThreadAction);
+export default definePlugin({
+  inject: [
+    Composer,
+    Environments,
+    Hosts,
+    Layout,
+    Navigate,
+    Projects,
+    Threads,
+    ThreadSections,
+    ThreadsView,
+  ],
+  apply(ctx) {
+    ctx.threadsView.list.add({
+      id: "thread-list",
+      title: "Thread list",
+      description:
+        "Pinned threads, custom sections, projects, machines, and nested threads.",
+      component: ThreadList,
+    });
+    ctx.threadsView.action.add(moveThreadAction);
+  },
 });

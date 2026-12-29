@@ -8,7 +8,7 @@ import { createMigratedConnection } from "@bb/db/testing";
 import { encodeClientTurnRequestIdNumber } from "@bb/domain";
 import type { Logger } from "@bb/logger";
 import { RESERVED_AGENT_TOOL_NAMES } from "@get-bb/plugin-sdk/internal/host-policy";
-import { createAiServiceRegistry } from "../../../src/services/ai/ai-service-registry.js";
+import { createAiServices } from "../../../src/services/ai/ai-services.js";
 import {
   createPluginService,
   type PluginService,
@@ -70,7 +70,7 @@ describe("bb.agents.registerTool", () => {
     db = createMigratedConnection();
     workDir = await mkdtemp(join(tmpdir(), "bb-plugin-tools-test-"));
     service = createPluginService({
-      aiServices: createAiServiceRegistry(),
+      aiServices: createAiServices({ changed: () => {} }),
       telemetry: createNoopTelemetryService(),
       db,
       hub: {
@@ -178,6 +178,7 @@ describe("bb.agents.registerTool", () => {
     const ctx = {
       threadId: "thr_1",
       projectId: "proj_1",
+      callId: "call_1",
       signal: new AbortController().signal,
     };
     const alpha = service.findAgentTool("alpha_tool")!;
@@ -265,6 +266,7 @@ describe("bb.agents.registerTool", () => {
     const ctx = {
       threadId: "thr_1",
       projectId: "proj_1",
+      callId: "call_1",
       signal: new AbortController().signal,
     };
     const found = service.findAgentTool("search_issues")!;
@@ -666,7 +668,7 @@ describe("bb.agents.contributeInstructions", () => {
     db = createMigratedConnection();
     workDir = await mkdtemp(join(tmpdir(), "bb-plugin-instr-test-"));
     service = createPluginService({
-      aiServices: createAiServiceRegistry(),
+      aiServices: createAiServices({ changed: () => {} }),
       telemetry: createNoopTelemetryService(),
       db,
       hub: {
@@ -1147,6 +1149,7 @@ describe("internal tool-call dispatch to plugin tools", () => {
                 execute: (params: any, ctx: any) =>
                   "thread=" + ctx.threadId +
                   " project=" + ctx.projectId +
+                  " call=" + ctx.callId +
                   " aborted=" + String(ctx.signal?.aborted) +
                   " params=" + JSON.stringify(params),
               });
@@ -1200,7 +1203,7 @@ describe("internal tool-call dispatch to plugin tools", () => {
           contentItems: [
             {
               type: "inputText",
-              text: `thread=${thread.id} project=${project.id} aborted=false params={"foo":1}`,
+              text: `thread=${thread.id} project=${project.id} call=call-plugin-tool aborted=false params={"foo":1}`,
             },
           ],
         });

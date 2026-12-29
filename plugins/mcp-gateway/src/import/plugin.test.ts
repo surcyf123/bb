@@ -1,10 +1,9 @@
-import { experimental_BbHttpError } from "@get-bb/plugin-sdk";
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { HttpError } from "@get-bb/plugin/server";
+import { createFakePluginHost, startPlugin } from "@get-bb/plugin/testing";
 import { expect, it, vi } from "vitest";
 import { z } from "zod";
-import plugin, { EXPERIMENT_KEY } from "../server.js";
-import { importScanSchema } from "./contract.js";
-import { importRpcMethods } from "./plugin.js";
+import entry, { EXPERIMENT_KEY } from "../server.js";
+import { importAppliedSchema, importScanSchema } from "./contract.js";
 
 it("lists on the chosen machine, re-reads approved keys and imports without a probe, a file write or a copied credential", async () => {
   const { bb, harness } = createFakePluginHost({
@@ -38,7 +37,7 @@ it("lists on the chosen machine, re-reads approved keys and imports without a pr
       .parse(raw);
     if (target.path === "/project/.mcp.json")
       return { contentEncoding: "utf8", content: JSON.stringify(data) };
-    throw new experimental_BbHttpError({
+    throw new HttpError({
       code: null,
       status: 404,
       message: "not found",
@@ -49,7 +48,7 @@ it("lists on the chosen machine, re-reads approved keys and imports without a pr
     .spyOn(globalThis, "fetch")
     .mockRejectedValue(new Error("No upstream requests during import"));
   try {
-    plugin(bb);
+    await startPlugin(entry, { bb });
     const scan = importScanSchema.parse(
       await harness.behavior.callRpc("imports.scan", scope),
     );
@@ -78,9 +77,7 @@ it("lists on the chosen machine, re-reads approved keys and imports without a pr
       "--json",
     );
     expect(applied.exitCode, applied.stderr).toBe(0);
-    const result = importRpcMethods["imports.apply"].output.parse(
-      JSON.parse(applied.stdout ?? ""),
-    );
+    const result = importAppliedSchema.parse(JSON.parse(applied.stdout ?? ""));
     expect(result.added).toHaveLength(2);
     expect(result.added[0]).toMatchObject({
       connection: {
@@ -129,7 +126,7 @@ it("lists on the chosen machine, re-reads approved keys and imports without a pr
     expect((await cli("--all")).stdout).toContain("Imported 0.");
     expect(harness.sdk.callsTo("files.write")).toEqual([]);
     expect(harness.sdk.callsTo("hosts.directory")).toContainEqual([
-      { hostId: "remote" },
+      { hostId: "remote", signal: expect.any(AbortSignal) },
     ]);
     expect(fetch).not.toHaveBeenCalled();
     const shown = JSON.stringify([

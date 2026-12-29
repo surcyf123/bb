@@ -2,11 +2,11 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { experimental_createBridgeJsonRpcTestHarness as createBridgeJsonRpcTestHarness } from "@get-bb/plugin-sdk/provider-bridge/testing";
+import { createBridgeJsonRpcTestHarness } from "@get-bb/plugin/provider-bridge/testing";
 import {
   experimental_trackChildProcesses,
   type ExperimentalChildProcessTracker,
-} from "@get-bb/plugin-sdk/testing";
+} from "@get-bb/plugin/testing";
 import { handleLine } from "./bridge.js";
 import { cleanupBridgeProcessTest } from "./bridge-process.test-support.js";
 import { stubFakeCodexAppServer } from "./fake-codex-app-server-harness.js";

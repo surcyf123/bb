@@ -1,10 +1,15 @@
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   createFakePluginHost,
   makePluginAgentConfigurationContext,
-} from "@get-bb/plugin-sdk/testing";
-import plugin from "./server.js";
+  startPlugin,
+} from "@get-bb/plugin/testing";
+import entry from "./server.js";
+const plugin = async (bb: BbPluginApi) => {
+  await startPlugin(entry, { bb });
+};
 
 const bundledSkills = readdirSync(new URL("./skills", import.meta.url), {
   withFileTypes: true,
@@ -13,7 +18,7 @@ const bundledSkills = readdirSync(new URL("./skills", import.meta.url), {
   .map((entry) => entry.name);
 
 it("keeps the introduction and skill switches independent across reloads", async () => {
-  const { bb, harness } = createFakePluginHost({
+  let { bb, harness } = createFakePluginHost({
     pluginId: "bb-guide",
     agentSkillIds: bundledSkills,
   });
@@ -44,7 +49,7 @@ it("keeps the introduction and skill switches independent across reloads", async
     ]);
     await harness.behavior.setSettings({ skills: false });
     expect(await skills()).toEqual([]);
-    await harness.lifecycle.reload(plugin);
+    ({ harness } = await harness.lifecycle.reload(plugin));
     expect(instructions()).toBeNull();
     expect(await skills()).toEqual([]);
     await harness.behavior.setSettings({ introduction: true, skills: true });

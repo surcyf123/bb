@@ -1,8 +1,7 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import {
-  useRpc,
-  experimental_ProviderIcon as ProviderIcon,
-} from "@get-bb/plugin-sdk/app";
+import { ProviderIcon } from "@get-bb/plugin/experimental-ui";
+import { useService } from "@get-bb/plugin/app";
+import { formatUsdCents } from "./usage-format.js";
 import { Button } from "@/components/ui/button";
 import { ActivityMotion } from "@/components/ui/activity-motion";
 import { Icon } from "@/components/ui/icon";
@@ -13,7 +12,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
-import type { providerUsageRpcContract, UsageRequest } from "./server.js";
+import { UsageReports, type UsageRequest } from "./contract.js";
 import {
   emptyUsageMessage,
   hasReportedUsage,
@@ -93,16 +92,6 @@ function formatReset(resetsAt: string | null): string | null {
     minute: "2-digit",
   });
   return `Resets ${formatted}`;
-}
-
-function formatUsdCents(cents: number, alwaysShowCents: boolean): string {
-  const hasFractionalDollar = cents % 100 !== 0;
-  return new Intl.NumberFormat(undefined, {
-    style: "currency",
-    currency: "USD",
-    minimumFractionDigits: alwaysShowCents || hasFractionalDollar ? 2 : 0,
-    maximumFractionDigits: 2,
-  }).format(cents / 100);
 }
 
 function usageWindowValue(window: UsageWindow): string {
@@ -548,7 +537,7 @@ export async function loadUsage(
 }
 
 export function UsageSettings() {
-  const rpc = useRpc<typeof providerUsageRpcContract>();
+  const usage = useService(UsageReports);
   const [machines, setMachines] = useState<UsageMachine[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -565,12 +554,11 @@ export function UsageSettings() {
       running = true;
       setLoading(true);
       try {
-        await loadUsage(
-          (input) => rpc.call("getUsage", input),
-          selectedId,
-          force,
-          { disposed: () => disposed, setMachines, setError },
-        );
+        await loadUsage(usage.getUsage, selectedId, force, {
+          disposed: () => disposed,
+          setMachines,
+          setError,
+        });
       } finally {
         running = false;
         if (!disposed) setLoading(false);
@@ -584,7 +572,7 @@ export function UsageSettings() {
       disposed = true;
       window.clearInterval(timer);
     };
-  }, [rpc, selectedId, refresh]);
+  }, [usage, selectedId, refresh]);
   return (
     <UsageSettingsContent
       machines={machines}

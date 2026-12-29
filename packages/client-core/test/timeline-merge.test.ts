@@ -11,6 +11,7 @@ import type {
 } from "@bb/server-contract";
 import {
   mergeLoadedTimelineWithLatest,
+  prependLoadedTimelinePage,
   prependOlderTimelineRows,
   MAX_LOADED_ROWS_ABOVE_LATEST_WINDOW,
   recoverLoadedTimelineAfterStaleCursor,
@@ -166,6 +167,7 @@ function makeLoadedTimelineState(
     latestWindowEndSequence,
     rows,
     olderCursor,
+    scrollbackRowIds: new Set(),
     surfaceKey: "thread-1:default",
   };
 }
@@ -1149,6 +1151,43 @@ describe("snapshot content pagination", () => {
     },
   );
 
+  it("compares a shifted row copy only once while the tail streams", () => {
+    const retained = commandRow({ id: "retained", sequence: 2 });
+    let outputReads = 0;
+    const shifted = {
+      ...retained,
+      get output() {
+        outputReads++;
+        return retained.output;
+      },
+    };
+    const tail = commandRow({ id: "tail", sequence: 3 });
+    const cursor = timelineCursor({ id: "window", sequence: 2 });
+    const current = makeLoadedTimelineState(
+      [userRow({ id: "old", sequence: 1 }), retained],
+      null,
+    );
+    const merge = (loaded: LoadedTimelineState, rows: TimelineRow[]) =>
+      mergeLoadedTimelineWithLatest({
+        current: loaded,
+        latestTimeline: makeTimelineResponse(rows, cursor),
+        surfaceKey: loaded.surfaceKey,
+      });
+    const latest = [shifted, tail];
+    const first = merge(current, latest);
+    expect(first.rows[1]).toBe(retained);
+    outputReads = 0;
+    const streamed = applyRowUpserts(latest, [{ ...tail, output: "more" }]);
+    const second = merge(first, streamed!);
+    expect(second.rows[1]).toBe(retained);
+    expect(outputReads).toBe(0);
+
+    const changed = { ...retained, output: "corrected" };
+    const third = merge(second, [changed, tail]);
+    expect(third.rows[1]).toBe(changed);
+    expect(merge(third, latest).rows[1]).toBe(shifted);
+  });
+
   it("retains older children when a delta updates a partially loaded summary", () => {
     const olderChild = commandRow({ id: "older-command", sequence: 2 });
     const child = commandRow({ id: "live-command", sequence: 3 });
@@ -1295,6 +1334,39 @@ describe("releasing rows above the latest window", () => {
       latestTimeline.timelinePage.olderCursor,
     );
     expect(released.latestWindowEndSequence).toBe(latestTimeline.maxSeq);
+  });
+
+  it("releases only when the live backlog exceeds the limit after prepending history", () => {
+    const cursor = timelineCursor({ id: "older-content", sequence: 1 });
+    const history = Array.from(
+      { length: MAX_LOADED_ROWS_ABOVE_LATEST_WINDOW + 1 },
+      (_, index) => commandRow({ id: `history-${index}`, sequence: 1 }),
+    );
+    const releaseAfterPaging = (liveBacklog: number) => {
+      const { current, latestTimeline } = streamedView(liveBacklog);
+      const paged = prependLoadedTimelinePage({
+        current,
+        olderCursor: cursor,
+        olderRows: [...history, current.rows[0]!],
+      });
+      const released = releaseLoadedRowsAboveLatestWindow({
+        current: paged,
+        latestTimeline,
+        surfaceKey: current.surfaceKey,
+      });
+      return { paged, released, latestTimeline };
+    };
+
+    const atLimit = releaseAfterPaging(MAX_LOADED_ROWS_ABOVE_LATEST_WINDOW);
+    expect(atLimit.released).toBe(atLimit.paged);
+    const overLimit = releaseAfterPaging(
+      MAX_LOADED_ROWS_ABOVE_LATEST_WINDOW + 1,
+    );
+    expect(overLimit.released.rows).toBe(overLimit.latestTimeline.rows);
+    expect(overLimit.released.olderCursor).toBe(
+      overLimit.latestTimeline.timelinePage.olderCursor,
+    );
+    expect(overLimit.released.scrollbackRowIds.size).toBe(0);
   });
 
   it("keeps a short backlog, and a view that is behind the latest window", () => {

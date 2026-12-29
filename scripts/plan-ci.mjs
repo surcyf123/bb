@@ -36,6 +36,7 @@ const full = {
   staticNeeded: true,
   appBuild: true,
   sdkBuild: true,
+  pluginRegression: true,
   renderInvariants: true,
   reason: "Full cross-platform coverage",
 };
@@ -105,6 +106,7 @@ function select() {
     staticNeeded: false,
     appBuild: false,
     sdkBuild: false,
+    pluginRegression: false,
     renderInvariants: false,
     reason,
   });
@@ -234,8 +236,16 @@ function select() {
     appBuild: tasks.some(
       (task) => task.package === "@bb/app" && task.name === "build",
     ),
+    pluginRegression: paths.some((path) =>
+      /^(?:plugins\/|packages\/(?:plugin-sdk|plugin-build|query-tags)\/|apps\/(?:app|host-daemon|server)\/.*plugin)/u.test(
+        path,
+      ),
+    ),
     sdkBuild: tasks.some(
-      (task) => task.package === "@get-bb/plugin-sdk" && task.name === "build",
+      (task) =>
+        ["@get-bb/plugin-sdk", "@get-bb/plugin", "@get-bb/plugins"].includes(
+          task.package,
+        ) && task.name === "build",
     ),
     renderInvariants: paths.some(touchesRenderedClient),
     buildFilters: filtersFor(buildPackages),

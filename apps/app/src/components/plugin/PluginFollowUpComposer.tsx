@@ -31,6 +31,7 @@ import {
   type PromptBoxHandle,
   type TypeaheadConfig,
 } from "@/components/promptbox/ComposerBox";
+import type { AttachmentDraft } from "@/components/promptbox/usePendingAttachmentUploads";
 import { usePromptVoice } from "@/components/promptbox/usePromptVoice";
 import { useDraftAttachmentUploads } from "@/components/thread/composer";
 import { useProjectPromptHistory } from "@/hooks/queries/project-queries";
@@ -41,6 +42,8 @@ import { usePromptMentionTriggers } from "@/hooks/usePromptMentions";
 import { createCoreComposerActions } from "@/lib/plugin-composer-handle";
 import { promptHistoryEntriesToDrafts } from "@/lib/prompt-history";
 
+type FollowUpDraft = ComposerDraftStore & AttachmentDraft;
+
 export function PluginFollowUpComposer(props: FollowUpComposerProps) {
   const pluginId = useContext(PluginContext) ?? "unknown";
   const steerOnEnter = useSteerActiveThreadOnEnter();
@@ -48,8 +51,10 @@ export function PluginFollowUpComposer(props: FollowUpComposerProps) {
     kind: "plugin-follow-up",
     key: `${pluginId}/${props.draftKey ?? pluginId}`,
   });
-  const draft = useMemo<ComposerDraftStore>(
+  const draft = useMemo<FollowUpDraft>(
     () => ({
+      storageKey: controller.storageKey,
+      addAttachment: controller.addAttachment,
       getCurrent: controller.getCurrent,
       subscribeDraft: controller.subscribe,
       setDraft: controller.setDraft,
@@ -104,7 +109,7 @@ export function FollowUpComposerBox({
   steerOnEnter,
 }: FollowUpComposerProps & {
   host: PluginComposerHost;
-  draft: ComposerDraftStore;
+  draft: FollowUpDraft;
   steerOnEnter: boolean;
 }) {
   const enterSteers = steerable && steerOnEnter;
@@ -172,19 +177,7 @@ export function FollowUpComposerBox({
   );
   const uploads = useDraftAttachmentUploads({
     projectId: projectId ?? "",
-    target:
-      projectId === null
-        ? null
-        : {
-            key: host.textEffectKey,
-            addAttachment: (attachment) => {
-              const current = draft.getCurrent();
-              draft.setDraft({
-                ...current,
-                attachments: [...current.attachments, attachment],
-              });
-            },
-          },
+    draft: projectId === null ? null : draft,
   });
   const attachments = useMemo<AttachmentsConfig | undefined>(
     () =>

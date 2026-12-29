@@ -1,29 +1,31 @@
 import {
-  experimental_ComposerRoot as ComposerRoot,
-  experimental_FailedVoiceRecordings as FailedVoiceRecordings,
-  experimental_Icon as SdkIcon,
-  experimental_matchesShortcutKey as matchesShortcutKey,
-  experimental_ShortcutHint as AppCommandShortcutHint,
-  experimental_useComposerCommandSearch as useComposerCommandSearch,
-  experimental_useComposerContributions as useComposerContributions,
-  experimental_useComposerMentionSearch as useComposerMentionSearch,
-  experimental_useComposerRenderer as useComposerRenderer,
+  ComposerRoot,
+  FailedVoiceRecordings,
+  Icon as SdkIcon,
+  matchesShortcutKey,
+  ShortcutHint as AppCommandShortcutHint,
+  useComposerCommandSearch,
+  useComposerContributions,
+  useComposerMentionSearch,
+  useComposerRenderer,
+  readPromptMentionClipboard,
+  VoiceInputButton,
+  VoiceRecordingBar,
+  type ComposerCommandSuggestion,
+  type ComposerEditor,
+  type ComposerEditorState,
+  type ComposerAction,
+  type ComposerInput,
+  type DroppedThreadMention,
+  type ComposerPromptAction as PromptBoxAction,
+} from "@get-bb/plugin/experimental-ui";
+import {
   useComposer,
-  experimental_readPromptMentionClipboard as readPromptMentionClipboard,
-  experimental_VoiceInputButton as VoiceInputButton,
-  experimental_VoiceRecordingBar as VoiceRecordingBar,
   type ComposerAttachment,
   type ComposerDraft,
   type ComposerDraftSnapshot,
   type ComposerMention,
-  type ExperimentalComposerCommandSuggestion,
-  type ExperimentalComposerEditor,
-  type ExperimentalComposerEditorState,
-  type ExperimentalComposerAction,
-  type ExperimentalComposerInput,
-  type ExperimentalDroppedThreadMention,
-  type ExperimentalComposerPromptAction as PromptBoxAction,
-} from "@get-bb/plugin-sdk/app";
+} from "@get-bb/plugin/ui";
 import type { Node as ProseMirrorNode, Slice } from "@tiptap/pm/model";
 import { CommandManager } from "@tiptap/core";
 import { closeHistory } from "@tiptap/pm/history";
@@ -47,7 +49,7 @@ import {
   type Ref,
 } from "react";
 import {
-  commandPillDismissedRangeEnd,
+  pillDismissedRangeEnd,
   findActiveTrigger,
   type ActiveTrigger,
   type TypeaheadTrigger,
@@ -1027,7 +1029,7 @@ export function PromptBoxInternal({
   compact,
   history,
   voice,
-}: ExperimentalComposerInput) {
+}: ComposerInput) {
   const compactWhen = compact?.when ?? null;
   const compactPlaceholder = compact?.placeholder;
   const renderer = useComposerRenderer();
@@ -1209,7 +1211,7 @@ export function PromptBoxInternal({
   const [selectedSuggestionKey, setSelectedSuggestionKey] = useState<
     string | null
   >(null);
-  const [expandedImageIndex, setExpandedImageIndex] = useState<number | null>(
+  const [expandedImagePath, setExpandedImagePath] = useState<string | null>(
     null,
   );
   const [activeHistoryIndex, setActiveHistoryIndex] = useState<number | null>(
@@ -2484,11 +2486,7 @@ export function PromptBoxInternal({
   );
 
   const insertDroppedThreads = useCallback(
-    (
-      threads: readonly ExperimentalDroppedThreadMention[],
-      x: number,
-      y: number,
-    ) => {
+    (threads: readonly DroppedThreadMention[], x: number, y: number) => {
       const currentEditor = editorRef.current;
       if (!currentEditor || currentEditor.isDestroyed || threads.length === 0)
         return;
@@ -2522,6 +2520,10 @@ export function PromptBoxInternal({
       if (!currentEditor || activeTrigger?.kind !== "mention") return;
 
       const replacement = item.text.trim();
+      const trailingText = mentionPillTrailingText(
+        currentEditor.state.doc,
+        activeTrigger.to,
+      );
       insertPromptMentionPill({
         editor: currentEditor,
         range: { from: activeTrigger.from, to: activeTrigger.to },
@@ -2533,13 +2535,13 @@ export function PromptBoxInternal({
               : `${activeTrigger.char}${replacement}`,
           },
         ],
-        trailingText: mentionPillTrailingText(
-          currentEditor.state.doc,
-          activeTrigger.to,
-        ),
+        trailingText,
         dismissedTrigger: {
           start: activeTrigger.from,
-          end: activeTrigger.from + 2,
+          end: pillDismissedRangeEnd({
+            triggerPosition: activeTrigger.from,
+            trailingText,
+          }),
           hasLeftRange: false,
           reopenBeforeOffset: null,
         },
@@ -2549,7 +2551,7 @@ export function PromptBoxInternal({
   );
 
   const applyCommandSuggestion = useCallback(
-    (item: ExperimentalComposerCommandSuggestion) => {
+    (item: ComposerCommandSuggestion) => {
       const currentEditor = editorRef.current;
       if (!currentEditor || activeTrigger === null) return;
       if (activeTrigger.kind !== "command") return;
@@ -2570,7 +2572,7 @@ export function PromptBoxInternal({
         trailingText,
         dismissedTrigger: {
           start: activeTrigger.from,
-          end: commandPillDismissedRangeEnd({
+          end: pillDismissedRangeEnd({
             triggerPosition: activeTrigger.from,
             trailingText,
           }),
@@ -2814,22 +2816,20 @@ export function PromptBoxInternal({
     ],
   );
 
-  const canSubmitActionAfterVoice = (
-    action: ExperimentalComposerAction | null,
-  ) =>
+  const canSubmitActionAfterVoice = (action: ComposerAction | null) =>
     action !== null &&
     (!action.requiresInput || hasSubmittableInput) &&
     !isAttaching &&
     !isSubmitting &&
     !submitDisabled;
-  const canSubmitAction = (action: ExperimentalComposerAction | null) =>
+  const canSubmitAction = (action: ComposerAction | null) =>
     canSubmitActionAfterVoice(action) && !showVoiceActionGroup;
   const canSubmitVoiceTranscript =
     hasSubmittableInput && canSubmitActionAfterVoice(primarySubmitAction);
   const canPrimarySubmit = canSubmitAction(primarySubmitAction);
   const canSubmit = hasSubmittableInput && canPrimarySubmit;
   const canModifierSubmit = canSubmitAction(modifierSubmitAction);
-  const composerEditorState = useMemo<ExperimentalComposerEditorState>(
+  const composerEditorState = useMemo<ComposerEditorState>(
     () => ({ layout: composerLayout }),
     [composerLayout],
   );
@@ -2852,7 +2852,7 @@ export function PromptBoxInternal({
     },
     [isPointerCoarse, scheduleRevealEditorSelection],
   );
-  const composerEditor = useMemo<ExperimentalComposerEditor>(
+  const composerEditor = useMemo<ComposerEditor>(
     () => ({
       state: composerEditorState,
       insertAtCursor: insertAtCursorForPlugin,
@@ -3219,9 +3219,10 @@ export function PromptBoxInternal({
         }
       }
 
-      if (isModifierSubmitKeyEvent(event) && onModifierSubmit) {
+      if (isModifierSubmitKeyEvent(event)) {
         event.preventDefault();
-        submitModifierPrompt();
+        if (onModifierSubmit) submitModifierPrompt();
+        else submitPrompt();
         return true;
       }
 
@@ -3372,8 +3373,8 @@ export function PromptBoxInternal({
               attachments={attachments}
               pendingUploads={pendingUploads}
               attachmentProjectId={attachmentProjectId}
-              expandedImageIndex={expandedImageIndex}
-              onExpandedImageIndexChange={setExpandedImageIndex}
+              expandedImagePath={expandedImagePath}
+              onExpandedImagePathChange={setExpandedImagePath}
               onRemoveAttachment={
                 onUpdateAttachments ? removeAttachment : undefined
               }
@@ -3484,8 +3485,8 @@ export function PromptBoxInternal({
                   attachments={attachments}
                   pendingUploads={pendingUploads}
                   attachmentProjectId={attachmentProjectId}
-                  expandedImageIndex={expandedImageIndex}
-                  onExpandedImageIndexChange={setExpandedImageIndex}
+                  expandedImagePath={expandedImagePath}
+                  onExpandedImagePathChange={setExpandedImagePath}
                   onRemoveAttachment={
                     onUpdateAttachments ? removeAttachment : undefined
                   }

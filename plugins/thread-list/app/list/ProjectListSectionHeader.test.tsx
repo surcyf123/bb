@@ -5,15 +5,16 @@ import type { ReactNode } from "react";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
-  PluginSidebarSplitLayout,
-  PluginSidebarThreadRowStatus,
-} from "@get-bb/plugin-sdk/app";
+  SidebarSplitLayout,
+  SidebarThreadRowStatus,
+} from "@get-bb/plugin/ui";
 import {
   installTestPluginRuntime,
   renderSlot,
-} from "@get-bb/plugin-sdk/testing/app";
+} from "@get-bb/plugin/testing/app";
 import type { SectionThreadDndState } from "../dnd/useSectionThreadDnd.js";
 import { makeSidebarThread } from "../model/fixtures.js";
+import { SidebarScrollAreaProvider } from "../ui/sidebar.js";
 
 installTestPluginRuntime();
 const { TopLevelSidebarSection } = await import("./TopLevelSidebarSection.js");
@@ -27,8 +28,8 @@ function Slot({ children }: { children: ReactNode }) {
 function renderTree(
   children: ReactNode,
   options: {
-    splitLayout?: PluginSidebarSplitLayout;
-    rowStatuses?: Record<string, PluginSidebarThreadRowStatus>;
+    splitLayout?: SidebarSplitLayout;
+    rowStatuses?: Record<string, SidebarThreadRowStatus>;
   } = {},
 ) {
   return renderSlot(
@@ -86,6 +87,32 @@ afterEach(() => {
 });
 
 describe("TopLevelSidebarSection", () => {
+  it("keeps the sticky heading in place when collapsing a partially scrolled section", () => {
+    const scrollElement = document.createElement("div");
+    scrollElement.scrollBy = vi.fn();
+    const onToggleCollapsed = vi.fn();
+    renderTree(
+      <SidebarScrollAreaProvider scrollElement={scrollElement}>
+        <TopLevelSidebarSection
+          label="Design"
+          collapseControl={{ isCollapsed: false, onToggleCollapsed }}
+        >
+          <div>Thread</div>
+        </TopLevelSidebarSection>
+      </SidebarScrollAreaProvider>,
+    );
+    const disclosure = screen.getByRole("button", {
+      name: "Collapse Design section",
+    });
+    const header = disclosure.closest('[data-sidebar-sticky-tier="label"]');
+    Object.defineProperty(header, "offsetTop", { value: 368 });
+
+    fireEvent.click(disclosure);
+
+    expect(onToggleCollapsed).toHaveBeenCalledOnce();
+    expect(scrollElement.scrollBy).toHaveBeenCalledWith(0, -368);
+  });
+
   it("lets shortcuts escape a focused disclosure while keeping activation local", () => {
     const onShortcut = vi.fn();
     const onToggleCollapsed = vi.fn();

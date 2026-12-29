@@ -3,7 +3,8 @@ import { lazyComponent } from "./lazy-component";
 import { useTimelineViewport } from "@/lib/timeline-viewport";
 import { applicationLinkApprovals } from "./application-url";
 import { appendQuoteToComposerDraft } from "@get-bb/plugin-sdk/internal/composer-handle";
-import { matchesAppShortcutKey } from "@bb/domain";
+import { isMacKeyboardPlatform, matchesAppShortcutKey } from "@bb/domain";
+import { browserPlatform } from "./app-keybindings";
 import { sliceUtf16Head } from "@bb/text-utils";
 import { searchPickerOptions } from "@bb/fuzzy-match";
 import {
@@ -150,6 +151,7 @@ import { DetailRow } from "@/components/ui/detail-card";
 import { ThreadContextCardRow } from "@/components/plugin/ThreadContextCardRow";
 import { SurfaceInfoSection } from "@/components/plugin/ThreadContextCardSection";
 import { ThreadInfo } from "@/components/secondary-panel/info/ThreadInfo";
+import { ThreadInfoEnvironmentRows } from "@/components/secondary-panel/info/ThreadInfoSlots";
 import { useThreadContextKind } from "@/components/plugin/thread-context-card-pane";
 import { useTabVisible } from "@/components/secondary-panel/tab-visibility";
 import { useServerChoices } from "@/hooks/useServerChoices";
@@ -213,7 +215,8 @@ export const pluginSdkAppImplementation = {
   experimental_FailedVoiceRecordings: FailedVoiceRecordings,
   experimental_ShortcutHint: AppCommandShortcutHint,
   experimental_useCommandShortcut: useExperimentalCommandShortcut,
-  experimental_matchesShortcutKey: matchesAppShortcutKey,
+  experimental_matchesShortcutKey: (event, key) =>
+    matchesAppShortcutKey(event, key, isMacKeyboardPlatform(browserPlatform())),
   experimental_sliceUtf16Head: sliceUtf16Head,
   experimental_searchPickerOptions: searchPickerOptions,
   experimental_ImageLightbox: LazyImageLightbox,
@@ -251,6 +254,7 @@ export const pluginSdkAppImplementation = {
   experimental_Diff: LazyPluginDiff,
   experimental_InfoSection: SurfaceInfoSection,
   experimental_ThreadInfo: ThreadInfo,
+  experimental_ThreadInfoEnvironmentRows: ThreadInfoEnvironmentRows,
   experimental_CollapsibleStackCard: CollapsibleStackCard,
   experimental_ThreadRowMetadata: ThreadRowMetadata,
   experimental_DetailRow: DetailRow,

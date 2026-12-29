@@ -1,13 +1,13 @@
+import { Hosts, Navigate, System } from "@get-bb/plugin";
+import { useObserve, useService } from "@get-bb/plugin/app";
 import type { ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
-import {
-  experimental_useCanOpenFileExternally,
-  useBbNavigate,
-  useSdk,
-  type ExperimentalLiveFileTarget,
-} from "@get-bb/plugin-sdk/app";
 
-type HostFile = Extract<ExperimentalLiveFileTarget, { kind: "host" }>;
+import {
+  useCanOpenFileExternally,
+  type LiveFileTarget,
+} from "@get-bb/plugin/experimental-ui";
+
+type HostFile = Extract<LiveFileTarget, { kind: "host" }>;
 interface SkillFileAccess {
   hostId: string | null;
   canOpen: boolean;
@@ -27,13 +27,12 @@ function ConnectedFile({
   target: HostFile;
   children: (file: SkillFileAccess) => ReactNode;
 }) {
-  const navigate = useBbNavigate();
-  const canOpen = experimental_useCanOpenFileExternally(target);
+  const navigate = useService(Navigate);
+  const canOpen = useCanOpenFileExternally(target);
   return children({
     hostId: target.hostId,
     canOpen,
-    open: () =>
-      navigate.experimental_openFileExternally({ target, location: null }),
+    open: () => navigate.openFileExternally({ target, location: null }),
   });
 }
 
@@ -44,16 +43,8 @@ export function SkillFile({
   path: string;
   children: (file: SkillFileAccess) => ReactNode;
 }) {
-  const sdk = useSdk();
-  const hosts = useQuery({
-    queryKey: ["hosts"],
-    queryFn: ({ signal }) => sdk.hosts.list({ signal, includeCreating: false }),
-    staleTime: 60_000,
-  });
-  const config = useQuery({
-    queryKey: ["systemConfig"],
-    queryFn: ({ signal }) => sdk.system.config({ signal }),
-  });
+  const hosts = useObserve(useService(Hosts).observe());
+  const config = useObserve(useService(System).observe());
   if (!config.data) return children(unavailable);
   const persistent = hosts.data?.filter((host) => host.type !== "ephemeral");
   const preferred = config.data.primaryHostId;

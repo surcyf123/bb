@@ -127,6 +127,32 @@ afterEach(async () => {
 });
 
 describe("startMachineAuthProxy", () => {
+  it("passes an event stream's headers on before its first event", async () => {
+    const upstream = http.createServer((_request, response) => {
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.flushHeaders();
+    });
+    const port = await listen(upstream);
+    const proxy = await startMachineAuthProxy({
+      target: () => ({
+        url: `http://127.0.0.1:${port}`,
+        headers: { authorization: "Bearer host-key" },
+      }),
+    });
+    proxies.push(proxy);
+    const controller = new AbortController();
+    try {
+      const response = await fetch(`${proxy.serverUrl}/events`, {
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(2000)]),
+      });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toBe("text/event-stream");
+    } finally {
+      controller.abort();
+      upstream.closeAllConnections();
+    }
+  });
+
   it.each(["before headers", "during response", "during upload"])(
     "closes upstream when the client disconnects %s",
     async (phase) => {
@@ -643,6 +669,41 @@ describe("startMachineAuthProxy", () => {
     }
     expect(upstreamRequests).toBe(3);
   });
+
+  it("forwards a POST when the agent assigns an already secure socket", async () => {
+    trustTlsPskUpstream();
+    const upstream = await listenWithStalledTlsHandshakes(0);
+    const proxy = await startMachineAuthProxy({
+      target: () => ({
+        url: `https://127.0.0.1:${upstream.port}`,
+        headers: {},
+      }),
+    });
+    proxies.push(proxy);
+
+    const agent = https.globalAgent;
+    const connect = agent.createConnection.bind(agent);
+    const handoff = vi
+      .spyOn(agent, "createConnection")
+      .mockImplementation((options, callback) => {
+        const socket = connect(options);
+        if (!socket) throw new Error("Expected a direct TLS connection");
+        socket.once("error", (error) => callback?.(error, socket));
+        socket.once("secureConnect", () => callback?.(null, socket));
+        return undefined;
+      });
+    try {
+      await expect(postThroughProxy(proxy, "payload")).resolves.toEqual({
+        status: 200,
+        text: "answered payload",
+      });
+      expect(upstream.connections()).toBe(1);
+      expect(upstream.bodies).toEqual(["payload"]);
+    } finally {
+      handoff.mockRestore();
+      upstream.destroy();
+    }
+  }, 45_000);
 
   it("retries on a new connection when the upstream TLS handshake never finishes", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });

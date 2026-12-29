@@ -1,3 +1,4 @@
+import { threadWritesHeard } from "../plugins/plugin-thread-writes.js";
 import {
   requestQueuedMachineReadiness,
   requestQueuedMessageDispatch,
@@ -99,6 +100,7 @@ import { toThreadQueuedMessage } from "./thread-queued-messages.js";
 import { isPreStartThreadStatus } from "./thread-status.js";
 import { queueInputForStartingTurn } from "./thread-turn-starting.js";
 import {
+  appendPluginMentionContext,
   ensureThreadIsWritable,
   formatAgentThreadInput,
   resolveMessageSenderThreadId,
@@ -401,6 +403,7 @@ async function runDispatchAttempt(
   }
   assertThreadHostAcceptsWork(deps.db, thread);
   await deps.providerRegistry.whenProviderRegistered(thread.providerId);
+  await threadWritesHeard(deps.db);
   if (
     args.source.kind !== "drain" &&
     thread.environmentId === null &&
@@ -523,6 +526,7 @@ async function runDispatchAttempt(
           : futureSendAt(payload.sendAt, sendNow),
       recheckAt,
       claimed,
+      preserveSchedule: !sendNow,
     });
     if (entry === null) {
       // The row vanished under a re-queue (the user deleted it). Nothing is
@@ -655,6 +659,7 @@ async function runDispatchAttempt(
     ) {
       const outcome = queueInputForStartingTurn(deps, {
         claimed,
+        preserveSchedule: !sendNow,
         input: queuedMessage,
         threadId: thread.id,
       });
@@ -783,14 +788,31 @@ async function runDispatchAttempt(
 
   // --- 2. dispatch --------------------------------------------------------
 
+  const beforeAppendInTransaction: SendThreadMessageTransactionPreflight = ({
+    tx,
+  }) => {
+    const current = getThread(tx, thread.id);
+    if (
+      current?.status !== thread.status ||
+      current.archivedAt !== thread.archivedAt
+    ) {
+      throw new DispatchThreadChangedError();
+    }
+    if (claimed !== null) {
+      consumeClaimedRows(claimed, thread.id, respectManualStopPause)({ tx });
+    }
+  };
+
   if (serverPlaced) {
-    const input =
-      senderThreadId === null
-        ? resolvedPayload.input
-        : formatAgentThreadInput({
-            input: resolvedPayload.input,
-            senderThreadId,
-          });
+    const { input } = await appendPluginMentionContext({
+      input:
+        senderThreadId === null
+          ? resolvedPayload.input
+          : formatAgentThreadInput({
+              input: resolvedPayload.input,
+              senderThreadId,
+            }),
+    });
     const steeredTurnId =
       attempt === "join-turn" ? getActiveTurnId(deps, thread.id) : null;
     if (attempt === "join-turn" && steeredTurnId === null) {
@@ -806,18 +828,7 @@ async function runDispatchAttempt(
     try {
       messageSequence = sendServerPlacedThreadMessage(deps, {
         author,
-        beforeAppendInTransaction: ({ tx }) => {
-          if (getThread(tx, thread.id)?.status !== thread.status) {
-            throw new DispatchThreadStatusChangedError();
-          }
-          if (claimed !== null) {
-            consumeClaimedRows(
-              claimed,
-              thread.id,
-              respectManualStopPause,
-            )({ tx });
-          }
-        },
+        beforeAppendInTransaction,
         execution,
         input,
         originPluginId: args.originPluginId,
@@ -838,7 +849,7 @@ async function runDispatchAttempt(
         thread,
       });
     } catch (error) {
-      if (!(error instanceof DispatchThreadStatusChangedError)) {
+      if (!(error instanceof DispatchThreadChangedError)) {
         throw error;
       }
       return reattemptDispatchForThreadChange(
@@ -884,21 +895,10 @@ async function runDispatchAttempt(
       trigger: args.trigger,
       ...(systemNotice !== null ? { systemNotice } : {}),
       ...(args.retryOf !== undefined ? { retryOf: args.retryOf } : {}),
-      beforeAppendInTransaction: ({ tx }) => {
-        if (getThread(tx, thread.id)?.status !== thread.status) {
-          throw new DispatchThreadStatusChangedError();
-        }
-        if (claimed !== null) {
-          consumeClaimedRows(
-            claimed,
-            thread.id,
-            respectManualStopPause,
-          )({ tx });
-        }
-      },
+      beforeAppendInTransaction,
     });
   } catch (error) {
-    if (!(error instanceof DispatchThreadStatusChangedError)) {
+    if (!(error instanceof DispatchThreadChangedError)) {
       throw error;
     }
     return reattemptDispatchForThreadChange(
@@ -915,7 +915,7 @@ async function runDispatchAttempt(
   return { kind: "dispatched", messageSequence };
 }
 
-class DispatchThreadStatusChangedError extends Error {}
+class DispatchThreadChangedError extends Error {}
 
 function futureSendAt(
   sendAt: number | undefined,

@@ -25,10 +25,16 @@ import {
   type TimelineWorkRowFullOutput,
   type TimelineWorkRowFullOutputState,
 } from "./useTimelineWorkRowFullOutput.js";
-import { buildThreadHostFileContentUrl } from "@/lib/file-content-urls";
+import {
+  buildProjectAttachmentContentUrl,
+  buildThreadHostFileContentUrl,
+  isProjectAttachmentPath,
+} from "@/lib/file-content-urls";
+import { useRememberedImageSize } from "../../ui/markdown-image-sizes.js";
 import type { ThreadTimelineImageViewSrcResolver } from "./types.js";
 
 interface WorkRowBodyProps {
+  projectId?: string;
   resolveImageViewSrc?: ThreadTimelineImageViewSrcResolver;
   row: TimelineViewWorkRow;
   workspaceRootPath: string | undefined;
@@ -40,6 +46,7 @@ type ImageWorkRow = Extract<
 >;
 
 interface ImageWorkRowBodyProps {
+  projectId: string | undefined;
   resolveImageViewSrc?: ThreadTimelineImageViewSrcResolver;
   row: ImageWorkRow;
 }
@@ -63,28 +70,46 @@ interface OutputPreviewNoteArgs {
 }
 
 interface ResolveImageViewSourceArgs {
+  projectId: string | undefined;
   resolveImageViewSrc: ThreadTimelineImageViewSrcResolver | undefined;
   row: ImageWorkRow;
 }
 
 function resolveImageViewSource({
+  projectId,
   resolveImageViewSrc,
   row,
 }: ResolveImageViewSourceArgs): string | null {
   if (!row.path || (row.workKind === "image-generation" && row.error)) {
     return null;
   }
-  return resolveImageViewSrc
-    ? resolveImageViewSrc({ path: row.path, threadId: row.threadId })
-    : buildThreadHostFileContentUrl(row.threadId, row.path);
+  if (resolveImageViewSrc) {
+    return resolveImageViewSrc({ path: row.path, threadId: row.threadId });
+  }
+  if (isProjectAttachmentPath({ path: row.path })) {
+    return projectId
+      ? buildProjectAttachmentContentUrl(projectId, row.path)
+      : null;
+  }
+  return buildThreadHostFileContentUrl(row.threadId, row.path);
 }
 
-function ImageWorkRowBody({ resolveImageViewSrc, row }: ImageWorkRowBodyProps) {
+function ImageWorkRowBody({
+  projectId,
+  resolveImageViewSrc,
+  row,
+}: ImageWorkRowBodyProps) {
   const [loadError, setLoadError] = useState(false);
   const [lightboxOpen, setLightboxOpen] = useState(false);
-  const imageSrc = resolveImageViewSource({ resolveImageViewSrc, row });
+  const imageSrc = resolveImageViewSource({
+    projectId,
+    resolveImageViewSrc,
+    row,
+  });
   const imageName = row.path ? fileNameFromPath(row.path) : "";
   const imageAlt = `${row.workKind === "image-generation" ? "Generated" : "Viewed"} image: ${imageName}`;
+  const remembered = useRememberedImageSize(imageSrc ?? "");
+  const size = remembered.size;
 
   const [resetKey, setResetKey] = useState({
     completedAt: row.completedAt,
@@ -126,9 +151,15 @@ function ImageWorkRowBody({ resolveImageViewSrc, row }: ImageWorkRowBodyProps) {
           src={imageSrc}
           alt=""
           className="block h-auto w-full object-contain"
-          loading="lazy"
+          width={size?.width}
+          height={size?.height}
+          loading={size === null ? "eager" : "lazy"}
           decoding="async"
-          onError={() => setLoadError(true)}
+          onLoad={remembered.onLoad}
+          onError={() => {
+            remembered.onError();
+            setLoadError(true);
+          }}
         />
       </button>
       <ImageLightbox
@@ -231,6 +262,7 @@ function ToolWorkRowBody({ row }: ToolWorkRowBodyProps) {
 }
 
 export function WorkRowBody({
+  projectId,
   resolveImageViewSrc,
   row,
   workspaceRootPath,
@@ -281,7 +313,11 @@ export function WorkRowBody({
     case "image-generation":
     case "image-view":
       return (
-        <ImageWorkRowBody row={row} resolveImageViewSrc={resolveImageViewSrc} />
+        <ImageWorkRowBody
+          projectId={projectId}
+          row={row}
+          resolveImageViewSrc={resolveImageViewSrc}
+        />
       );
     case "approval":
     case "web-search":

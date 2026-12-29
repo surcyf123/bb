@@ -7,7 +7,8 @@
     "typecheck": "tsrs --noEmit",
     "lint:type-aware": "oxlint -c ../../.oxlintrc.type-aware.json",
     "test:render-invariants": "vitest run --config vitest.render-invariants.config.ts",
-    "serve": "cross-env NODE_ENV=test node --conditions=source --import tsx src/serve.ts"
+    "serve": "cross-env NODE_ENV=test node --conditions=source --import tsx src/serve.ts",
+    "measure:open": "cross-env NODE_ENV=test node --conditions=source --import tsx src/measure-open.ts"
   },
   "dependencies": {
     "@bb/db": "workspace:*",
@@ -18,6 +19,7 @@
     "@bb/app": "workspace:*",
     "@bb/tsconfig": "workspace:*",
     "@types/node": "^22.20.5",
+    "bb-plugin-bb--mcp-gateway": "workspace:*",
     "cross-env": "^10.1.0",
     "playwright-core": "1.65.2",
     "tsrs": "0.18.0-ts7.1.0-dev.20260929",

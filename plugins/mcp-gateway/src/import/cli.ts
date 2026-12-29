@@ -1,10 +1,15 @@
-import { cliCommand, PluginCliError } from "@get-bb/plugin-sdk";
-import type { PluginCliContext, PluginCliResult } from "@get-bb/plugin-sdk";
+import {
+  cliCommand,
+  CliError,
+  type CliContext,
+  type CliResult,
+} from "@get-bb/plugin/server";
 import type { ImportApplied, ImportService } from "./contract.js";
-import type { ImportMachines } from "./plugin.js";
+import type { ImportMachines } from "./contract.js";
+import { commandLine } from "../stdio/spec.js";
 
 function invalid(message: string): never {
-  throw new PluginCliError(message, {
+  throw new CliError(message, {
     code: "invalid_input",
     hint: "Run bb mcp-gateway import --help.",
   });
@@ -12,7 +17,7 @@ function invalid(message: string): never {
 
 export interface ImportFromThread {
   (
-    context: PluginCliContext,
+    context: CliContext,
     request: {
       place: { hostId: string; projectPath: string | null };
       keys: string[] | "all";
@@ -21,7 +26,7 @@ export interface ImportFromThread {
       enabled: boolean;
       json: boolean;
     },
-  ): Promise<PluginCliResult | null>;
+  ): Promise<CliResult | null>;
 }
 
 export function importCommand(
@@ -151,10 +156,16 @@ export function importCommand(
               e.key,
               e.name,
               e.agent,
-              e.url ?? e.command,
+              e.url ??
+                (e.command === null
+                  ? null
+                  : commandLine({ command: e.command, args: e.args })),
               e.reason,
               e.importable && e.needsValues.length
                 ? "Re-enter: " + e.needsValues.join(", ")
+                : null,
+              e.importable && e.transport === "stdio"
+                ? "Asks before it runs"
                 : null,
             ]
               .filter(Boolean)

@@ -16,10 +16,7 @@ import {
   loadThreadConversationOutline,
 } from "./timeline.js";
 import { forgetTimelineGroupingContexts } from "./timeline-context-order.js";
-import {
-  forgetTimelineProjectionFolds,
-  setTimelineProjectionFoldLimit,
-} from "./timeline-projection-fold.js";
+import { forgetTimelineProjectionFolds } from "./timeline-projection-fold.js";
 import {
   forgetLatestTimelineSelections,
   setTimelineSelectionMemoLimits,
@@ -29,7 +26,10 @@ const historySchema = z.object({
   compactions: z.number().int().nonnegative(),
   rewriteGeneration: z.number().int().nonnegative(),
   rewrites: z.number().int().nonnegative(),
-  structuralGeneration: z.number().int().nonnegative(),
+  outlineGenerations: z.object({
+    all: z.number().int().nonnegative(),
+    exceptCompletedDeltas: z.number().int().nonnegative(),
+  }),
 });
 const threadSchema = z.custom<Thread>(
   (value) =>
@@ -74,11 +74,11 @@ const { databasePath } = z
 const port = parentPort;
 if (port === null) throw new Error("Off-thread read worker requires a parent");
 
-const WORKER_OUTLINE_CACHE_MAX_CHARS = 512_000_000;
+const WORKER_OUTLINE_CACHE_MAX_CHARS = 64_000_000;
 const WORKER_OUTLINE_CACHE_MAX_ENTRIES = 64;
-const WORKER_TIMELINE_MEMO_MAX_DATA_CHARS = 800_000_000;
-const WORKER_TIMELINE_MEMO_MAX_ENTRIES = 128;
-const WORKER_TIMELINE_MEMO_MAX_IDLE_ENTRIES = 64;
+const WORKER_TIMELINE_MEMO_MAX_DATA_CHARS = 120_000_000;
+const WORKER_TIMELINE_MEMO_MAX_ENTRIES = 48;
+const WORKER_TIMELINE_MEMO_MAX_IDLE_ENTRIES = 12;
 
 pinDatabaseDataVersion();
 setConversationOutlineCacheLimits({
@@ -90,13 +90,12 @@ setTimelineSelectionMemoLimits({
   maxEntries: WORKER_TIMELINE_MEMO_MAX_ENTRIES,
   maxIdleEntries: WORKER_TIMELINE_MEMO_MAX_IDLE_ENTRIES,
 });
-setTimelineProjectionFoldLimit(WORKER_TIMELINE_MEMO_MAX_ENTRIES);
 const db = createConnection(databasePath);
 const seenHistory = new Map<string, { compactions: number; rewrites: number }>();
 
 function syncHistory(request: ReadRequest): void {
   const threadId = request.thread.id;
-  const { compactions, rewriteGeneration, rewrites, structuralGeneration } =
+  const { compactions, rewriteGeneration, rewrites, outlineGenerations } =
     request.history;
   const seen = seenHistory.get(threadId);
   if (seen !== undefined && seen.rewrites !== rewrites) {
@@ -113,7 +112,7 @@ function syncHistory(request: ReadRequest): void {
   syncThreadEventRewriteGeneration(
     threadId,
     rewriteGeneration,
-    structuralGeneration,
+    outlineGenerations,
   );
 }
 

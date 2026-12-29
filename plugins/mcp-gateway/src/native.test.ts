@@ -3,7 +3,9 @@ import {
   createFakePluginHost,
   makeThreadResponse,
   makePluginAgentConfigurationContext,
-} from "@get-bb/plugin-sdk/testing";
+  startPlugin,
+} from "@get-bb/plugin/testing";
+import type { HttpCaller } from "@get-bb/plugin/experimental";
 import {
   Client,
   StreamableHTTPClientTransport,
@@ -13,21 +15,21 @@ import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import type { AddressInfo } from "node:net";
-import type { ExperimentalPluginHttpCaller } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   NATIVE_SERVER_NAME,
   NATIVE_TOKEN_TTL_MS,
-  contributeNativeMcpServer,
+  nativeMcpServer,
 } from "./native.js";
 import { loadSecretBox } from "./secrets.js";
-import plugin, { EXPERIMENT_KEY } from "./server.js";
+import entry, { EXPERIMENT_KEY } from "./server.js";
 import { createFakeServer } from "./testing/fake-server.js";
 import { firstText } from "./testing/harness.js";
 import {
   ROTATION_GRACE_MS,
   TOKEN_HEADER,
+  CLI_TOKEN_MIGRATIONS,
   TOKEN_MIGRATIONS,
   createSessionTokens,
 } from "./tokens.js";
@@ -56,7 +58,7 @@ async function listenFakeServer(): Promise<string> {
   return `http://127.0.0.1:${port}/mcp`;
 }
 
-function loadPlugin(experiments: readonly string[] = [EXPERIMENT_KEY]) {
+async function loadPlugin(experiments: readonly string[] = [EXPERIMENT_KEY]) {
   const host = createFakePluginHost({
     pluginId: PLUGIN_ID,
     loopbackBaseUrl: "http://127.0.0.1:4000",
@@ -64,7 +66,7 @@ function loadPlugin(experiments: readonly string[] = [EXPERIMENT_KEY]) {
   });
   cleanups.push(() => host.harness.lifecycle.dispose());
   host.harness.sdk.stub("projects.list", () => []);
-  plugin(host.bb);
+  await startPlugin(entry, { bb: host.bb });
   return host;
 }
 
@@ -76,7 +78,7 @@ function contextFor(threadId: string, providerId: string) {
 }
 
 const machine = { kind: "machine", hostId: "host-test" } as const;
-type Host = ReturnType<typeof loadPlugin>;
+type Host = Awaited<ReturnType<typeof loadPlugin>>;
 
 async function nativeToken(
   host: Host,
@@ -110,7 +112,7 @@ const postHeaders = (token: string) => ({
 async function initialize(
   host: Host,
   token: string,
-  caller: ExperimentalPluginHttpCaller,
+  caller: HttpCaller,
 ): Promise<Response> {
   const response = await host.harness.behavior.fetchHttp("POST", "/mcp", {
     experimental_caller: caller,
@@ -132,12 +134,12 @@ async function initialize(
 
 describe("handing the gateway to agents", () => {
   it("contributes nothing while the experiment is off or no connection is enabled", async () => {
-    const off = loadPlugin([]);
+    const off = await loadPlugin([]);
     expect(off.harness.registrations.experimental_mcpServersProvider).toBe(
       null,
     );
 
-    const on = loadPlugin();
+    const on = await loadPlugin();
     const resolve = on.harness.behavior.experimental_resolveMcpServers;
     expect(await resolve(contextFor("thr_1", "claude-code"))).toEqual([]);
 
@@ -150,7 +152,7 @@ describe("handing the gateway to agents", () => {
   });
 
   it("gives an MCP harness its route and a token that opens the gateway as that thread", async () => {
-    const host = loadPlugin();
+    const host = await loadPlugin();
     const url = await listenFakeServer();
     await host.harness.behavior.runCli(["add", url, "--slug", "fake"]);
 
@@ -197,7 +199,7 @@ describe("handing the gateway to agents", () => {
   });
 
   it("a stdio-only ACP agent lists and calls the real gateway through the advertised command", async () => {
-    const host = loadPlugin();
+    const host = await loadPlugin();
     await host.harness.behavior.runCli([
       "add",
       await listenFakeServer(),
@@ -331,7 +333,7 @@ describe("handing the gateway to agents", () => {
   }, 60_000);
 
   it("accepts only the machine named in a token; hostless CLI tokens are for the owner", async () => {
-    const host = loadPlugin();
+    const host = await loadPlugin();
     await host.harness.behavior.runCli([
       "add",
       await listenFakeServer(),
@@ -396,7 +398,7 @@ describe("handing the gateway to agents", () => {
     let clock = Date.now();
     const time = vi.spyOn(Date, "now").mockImplementation(() => clock);
     try {
-      const host = loadPlugin();
+      const host = await loadPlugin();
       await host.harness.behavior.runCli([
         "add",
         await listenFakeServer(),
@@ -404,7 +406,9 @@ describe("handing the gateway to agents", () => {
         "fake",
       ]);
       const before = await nativeToken(host, "a");
-      const restarted = await host.harness.lifecycle.reload(plugin);
+      const restarted = await host.harness.lifecycle.reload(async (bb) => {
+        await startPlugin(entry, { bb });
+      });
       cleanups.push(() => restarted.harness.lifecycle.dispose());
       expect(await nativeToken(restarted, "a")).toBe(before);
       clock += NATIVE_TOKEN_TTL_MS / 2 + 1;
@@ -420,10 +424,74 @@ describe("handing the gateway to agents", () => {
     }
   });
 
+  it("hands a thread the same headers after a restart and never shows its token in logs, RPC answers, CLI output or storage", async () => {
+    const host = await loadPlugin();
+    await host.harness.behavior.runCli([
+      "add",
+      await listenFakeServer(),
+      "--slug",
+      "fake",
+    ]);
+    const context = makePluginAgentConfigurationContext({
+      thread: { id: "a" },
+      host: { id: "host-test" },
+    });
+    const before =
+      await host.harness.behavior.experimental_resolveMcpServers(context);
+    const token = z.string().parse(before[0]?.headers[TOKEN_HEADER]);
+    expect((await initialize(host, token, machine)).status).toBe(200);
+    const restarted = await host.harness.lifecycle.reload(async (bb) => {
+      await startPlugin(entry, { bb });
+    });
+    cleanups.push(() => restarted.harness.lifecycle.dispose());
+    restarted.harness.sdk.stub("projects.list", () => []);
+    expect(
+      await restarted.harness.behavior.experimental_resolveMcpServers(context),
+    ).toEqual(before);
+    expect((await initialize(restarted, token, machine)).status).toBe(200);
+
+    const seen: string[] = [];
+    for (const argv of [
+      ["list"],
+      ["list", "--json"],
+      ["tools", "fake"],
+      ["logs", "fake"],
+    ]) {
+      const result = await restarted.harness.behavior
+        .runCli(argv, { threadId: "a", projectId: "project-test" })
+        .catch((error: unknown) => ({ stdout: String(error), stderr: "" }));
+      seen.push(result.stdout ?? "", result.stderr ?? "");
+    }
+    seen.push(
+      JSON.stringify(
+        await restarted.harness.behavior.callRpc("connections.list"),
+      ),
+    );
+    const db = restarted.bb.storage.database();
+    const tables = z
+      .array(z.object({ name: z.string() }))
+      .parse(
+        db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all(),
+      );
+    for (const { name } of tables) {
+      seen.push(JSON.stringify(db.prepare(`SELECT * FROM "${name}"`).all()));
+    }
+    seen.push(
+      JSON.stringify(host.harness.inspection.logEntries),
+      JSON.stringify(restarted.harness.inspection.logEntries),
+    );
+    const signature = z.string().parse(token.split(".")[1]);
+    expect(tables.map((table) => table.name)).toContain("session_tokens");
+    for (const text of seen) {
+      expect(text).not.toContain(token);
+      expect(text).not.toContain(signature);
+    }
+  });
+
   it.each(["thread.archived", "thread.deleted"] as const)(
     "%s immediately revokes current, retiring and manual tokens for just that thread",
     async (event) => {
-      const host = loadPlugin();
+      const host = await loadPlugin();
       await host.harness.behavior.runCli([
         "add",
         await listenFakeServer(),
@@ -459,7 +527,7 @@ describe("handing the gateway to agents", () => {
     cleanups.push(() => host.harness.lifecycle.dispose());
     let clock = 1_000_000;
     const db = host.bb.storage.database();
-    host.bb.storage.migrate(db, [...TOKEN_MIGRATIONS]);
+    host.bb.storage.migrate(db, [...TOKEN_MIGRATIONS, ...CLI_TOKEN_MIGRATIONS]);
     const tokens = createSessionTokens(
       loadSecretBox(host.bb.storage.experimental_directory()),
       { db, now: () => clock },
@@ -467,11 +535,13 @@ describe("handing the gateway to agents", () => {
     host.bb.http.route("POST", "/mcp", () => new Response(null), {
       auth: "local",
     });
-    contributeNativeMcpServer(host.bb, {
-      route: "/mcp",
-      tokens,
-      hasConnectionFor: () => true,
-    });
+    host.bb.agents.experimental_contributeMcpServers(
+      nativeMcpServer({
+        route: "/mcp",
+        tokens,
+        hasConnectionFor: () => true,
+      }),
+    );
     const tokenFor = async (threadId: string): Promise<string> => {
       const servers =
         await host.harness.behavior.experimental_resolveMcpServers(

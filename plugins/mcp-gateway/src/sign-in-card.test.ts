@@ -1,14 +1,17 @@
 import {
   createFakePluginHost,
   makePluginAgentConfigurationContext,
-} from "@get-bb/plugin-sdk/testing";
+  startPlugin,
+} from "@get-bb/plugin/testing";
+import type { InteractionResult } from "@get-bb/plugin/server";
 import {
   Client,
   StreamableHTTPClientTransport,
 } from "@modelcontextprotocol/client";
 import { afterEach, describe, expect, it } from "vitest";
 import { z } from "zod";
-import plugin, { EXPERIMENT_KEY } from "./server.js";
+import entry, { EXPERIMENT_KEY } from "./server.js";
+import { fakeInteractions } from "./testing/fake-interactions.js";
 import { createSignInPrompt } from "./sign-in-card.js";
 import {
   createFakeAuthServer,
@@ -55,7 +58,7 @@ async function world() {
     await authSocket.close();
   });
   host.harness.sdk.stub("projects.list", () => []);
-  plugin(host.bb);
+  await startPlugin(entry, { bb: host.bb });
   await host.harness.behavior.runCli(["add", url, "--name", "Notes"]);
 
   const cards = () =>
@@ -117,6 +120,88 @@ describe("the sign-in card in the thread", () => {
       content: [{ type: "text", text: "echo(modern): two" }],
     });
     expect(made.cards()).toEqual([]);
+  });
+
+  it("closes the card and answers the waiting calls when the person signs in somewhere else, with nobody looking at the thread", async () => {
+    const made = await world();
+    const first = made.callFromThread("one");
+    const second = made.callFromThread("two");
+    await expect.poll(() => made.cards().length).toBe(1);
+
+    await made.signIn();
+    expect(await first).toEqual({
+      content: [{ type: "text", text: "echo(modern): one" }],
+    });
+    expect(await second).toEqual({
+      content: [{ type: "text", text: "echo(modern): two" }],
+    });
+    expect(made.cards()).toHaveLength(1);
+    made.host.harness.behavior.submitInteraction(made.cards()[0]?.id ?? "", {
+      signedIn: true,
+    });
+    expect(made.cards()).toEqual([]);
+
+    const again = await made.callFromThread("three");
+    expect(again).toEqual({
+      content: [{ type: "text", text: "echo(modern): three" }],
+    });
+    expect(made.cards()).toEqual([]);
+  });
+
+  it("keeps waiting for another connection's sign-in, answers on its own, and closes the card after a grace period", async () => {
+    const signedIn = new Set<string>();
+    const listeners = new Set<(id: string) => void>();
+    const requests: { signal: AbortSignal | undefined }[] = [];
+    let answer: (value: {
+      outcome: "cancelled";
+      reason: "user";
+    }) => void = () => undefined;
+    const prompt = createSignInPrompt({
+      interactions: fakeInteractions((_request, options) => {
+        requests.push({ signal: options?.signal });
+        return new Promise((resolve) => {
+          answer = resolve;
+          options?.signal?.addEventListener("abort", () =>
+            resolve({ outcome: "cancelled", reason: "request-aborted" }),
+          );
+        });
+      }),
+      connection: (id) => ({ id, name: "Notes", url: "https://n.example" }),
+      isSignedIn: (id) => signedIn.has(id),
+      organization: () => null,
+      onSignedIn: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      timeoutMs: 1000,
+      closeAfterMs: 20,
+    });
+    const asked = prompt.ask({
+      threadId: "thr_1",
+      connectionId: "mcpc_notes",
+      reason: null,
+    });
+    await expect.poll(() => requests.length).toBe(1);
+    signedIn.add("mcpc_other");
+    for (const listener of listeners) listener("mcpc_other");
+    for (const listener of listeners) listener("mcpc_notes");
+    expect(requests[0]?.signal?.aborted).toBe(false);
+    signedIn.add("mcpc_notes");
+    for (const listener of listeners) listener("mcpc_notes");
+    expect(await asked).toBe("signed_in");
+    expect(requests[0]?.signal?.aborted).toBe(false);
+    await expect.poll(() => requests[0]?.signal?.aborted).toBe(true);
+    expect(listeners.size).toBe(0);
+
+    const declined = prompt.ask({
+      threadId: "thr_1",
+      connectionId: "mcpc_third",
+      reason: null,
+    });
+    await expect.poll(() => requests.length).toBe(2);
+    answer({ outcome: "cancelled", reason: "user" });
+    expect(await declined).toBe("declined");
+    expect(listeners.size).toBe(0);
   });
 
   it("ends the call with a clear error when the person says not now, or answers without signing in", async () => {
@@ -197,20 +282,19 @@ describe("createSignInPrompt", () => {
       reason: "user";
     }) => void = () => undefined;
     const prompt = createSignInPrompt({
-      ui: {
-        requestInput: (request) => {
-          requests.push(request);
-          return new Promise((resolve) => {
-            answer = resolve;
-          });
-        },
-      },
+      interactions: fakeInteractions((request) => {
+        requests.push(request);
+        return new Promise((resolve) => {
+          answer = resolve;
+        });
+      }),
       connection: (id) => ({
         id,
         name: "Notes",
         url: "https://notes.test/mcp",
       }),
       isSignedIn: () => signedIn,
+      organization: () => null,
       timeoutMs: 1_000,
     });
     const controller = new AbortController();
@@ -229,5 +313,74 @@ describe("createSignInPrompt", () => {
       await prompt.ask({ threadId: "t", connectionId: "c", reason: null }),
     ).toBe("signed_in");
     expect(requests).toHaveLength(1);
+  });
+
+  it("shows one organization card per thread however many connections need it, and answers once the organization is signed in", async () => {
+    let ready = false;
+    const requests: { threadId: string; title: string; payload: unknown }[] =
+      [];
+    const answers: ((value: InteractionResult) => void)[] = [];
+    const prompt = createSignInPrompt({
+      interactions: fakeInteractions((request) => {
+        requests.push({
+          threadId: request.threadId,
+          title: request.title,
+          payload: request.payload,
+        });
+        return new Promise((resolve) => {
+          answers.push(resolve);
+        });
+      }),
+      connection: (id) => ({ id, name: id, url: `https://${id}.test/mcp` }),
+      isSignedIn: () => false,
+      organization: () => ({ label: "acme.okta.com", covers: 2, ready }),
+      timeoutMs: 1_000,
+    });
+    const asks = [
+      prompt.ask({
+        threadId: "t1",
+        connectionId: "Notes",
+        reason: null,
+        need: "organization",
+      }),
+      prompt.ask({
+        threadId: "t1",
+        connectionId: "Docs",
+        reason: null,
+        need: "organization",
+      }),
+      prompt.ask({
+        threadId: "t2",
+        connectionId: "Docs",
+        reason: null,
+        need: "organization",
+      }),
+    ];
+    await expect.poll(() => requests.length).toBe(2);
+    expect(requests.map((request) => request.threadId)).toEqual(["t1", "t2"]);
+    expect(requests[0]).toMatchObject({
+      title: "Sign in to your organization (acme.okta.com)",
+      payload: {
+        need: "organization",
+        organization: { label: "acme.okta.com", covers: 2 },
+      },
+    });
+    ready = true;
+    for (const answer of answers)
+      answer({ outcome: "submitted", value: { signedIn: true } });
+    expect(await Promise.all(asks)).toEqual([
+      "signed_in",
+      "signed_in",
+      "signed_in",
+    ]);
+    expect(
+      await prompt.ask({
+        threadId: "t3",
+        connectionId: "Notes",
+        reason: null,
+        need: "organization",
+      }),
+    ).toBe("signed_in");
+    expect(requests).toHaveLength(2);
   });
 });

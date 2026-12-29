@@ -1,4 +1,4 @@
-import { experimental_selectedSkillMentions as selectedSkillMentions } from "@get-bb/plugin-sdk/provider-bridge";
+import { selectedSkillMentions } from "@get-bb/plugin/provider-bridge";
 import {
   jsonValueSchema,
   type BridgeMcpServer,
@@ -7,7 +7,7 @@ import {
   type ReasoningLevel,
   type RuntimePermissionPolicy,
   type ServiceTier,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@get-bb/plugin/provider-bridge";
 import fs from "node:fs";
 import path from "node:path";
 import type { ReasoningEffort as CodexReasoningEffort } from "./generated/codex-app-server/schema/ReasoningEffort.js";
@@ -680,16 +680,55 @@ export function buildCodexConfig(
 
 export const CONTRIBUTED_MCP_TOOL_TIMEOUT_SEC = 900;
 
+const ENV_REFERENCE = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/u;
+const BEARER_ENV_REFERENCE = /^Bearer \$\{([A-Za-z_][A-Za-z0-9_]*)\}$/u;
+
+function codexMcpHeaders(
+  headers: Readonly<Record<string, string>>,
+  envNames: Set<string>,
+): {
+  [key in string]?: JsonValue;
+} {
+  const literal: Record<string, string> = {};
+  const fromEnv: Record<string, string> = {};
+  let bearerTokenEnvVar: string | undefined;
+  for (const [name, value] of Object.entries(headers)) {
+    const bearer =
+      name.toLowerCase() === "authorization"
+        ? BEARER_ENV_REFERENCE.exec(value)
+        : null;
+    const whole = ENV_REFERENCE.exec(value);
+    if (bearer?.[1] !== undefined) {
+      bearerTokenEnvVar = bearer[1];
+      envNames.add(bearer[1]);
+    } else if (whole?.[1] !== undefined) {
+      fromEnv[name] = whole[1];
+      envNames.add(whole[1]);
+    } else literal[name] = value;
+  }
+  return {
+    http_headers: literal,
+    ...(Object.keys(fromEnv).length > 0 ? { env_http_headers: fromEnv } : {}),
+    ...(bearerTokenEnvVar === undefined
+      ? {}
+      : { bearer_token_env_var: bearerTokenEnvVar }),
+  };
+}
+
 export function buildCodexMcpServersConfig(
   mcpServers: readonly BridgeMcpServer[] | undefined,
 ): { [key in string]?: JsonValue } {
   const config: { [key in string]?: JsonValue } = {};
+  const envNames = new Set<string>();
   for (const server of mcpServers ?? []) {
     config[`mcp_servers.${server.name}`] = {
       url: server.url,
-      http_headers: { ...server.headers },
+      ...codexMcpHeaders(server.headers, envNames),
       tool_timeout_sec: CONTRIBUTED_MCP_TOOL_TIMEOUT_SEC,
     };
+  }
+  if (envNames.size > 0) {
+    config["shell_environment_policy.exclude"] = [...envNames].sort();
   }
   return config;
 }

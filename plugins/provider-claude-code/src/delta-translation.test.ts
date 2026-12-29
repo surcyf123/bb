@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ThreadEvent } from "@get-bb/plugin-sdk/provider-bridge/testing";
+import type { ThreadEvent } from "@get-bb/plugin/provider-bridge/testing";
 import {
   ITEM_ID_PATTERN,
   TURN_1,
@@ -1442,6 +1442,44 @@ describe("claude unhandled and ignored events", () => {
 
       expect(events).toMatchObject([]);
     }
+  });
+
+  it.each([
+    {
+      type: "system",
+      subtype: "permission_check_status",
+      tool_use_id: "toolu-1",
+      status: "checking",
+      uuid: "message-1",
+      session_id: "session-1",
+    },
+    {
+      type: "system",
+      subtype: "permission_check_status",
+      tool_use_id: "toolu-1",
+      status: "done",
+      uuid: "message-2",
+      session_id: "session-1",
+    },
+    {
+      type: "system",
+      subtype: "vcs_state_changed",
+      kind: "commit",
+      branch: "main",
+      cwd: "/repo",
+      uuid: "message-3",
+      session_id: "session-1",
+    },
+  ])("ignores Claude $subtype system event $uuid", (message) => {
+    const harness = createClaudeDeltaHarness();
+
+    const events = harness.translate({
+      jsonrpc: "2.0",
+      method: "sdk/message",
+      params: { threadId: "claude-thread-1", message },
+    });
+
+    expect(events).toEqual([]);
   });
 
   it("returns empty for non-compaction system messages", () => {

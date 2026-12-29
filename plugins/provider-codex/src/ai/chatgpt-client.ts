@@ -1,5 +1,5 @@
-import type { JsonValue } from "@get-bb/plugin-sdk";
-import type { JsonObject } from "@get-bb/plugin-sdk/provider-bridge";
+import type { JsonValue } from "@get-bb/plugin/ui";
+import type { JsonObject } from "@get-bb/plugin/provider-bridge";
 import { fetchChatGpt, isCloudflareChallenge } from "./chatgpt-fetch.js";
 import type {
   CodexAiCompleteInput,
@@ -15,7 +15,7 @@ import {
   type CodexOpenAiApiKeyCredentials,
 } from "./codex-auth.js";
 import { AiServiceFailure } from "./failure.js";
-import { experimental_sliceUtf16Head as sliceUtf16Head } from "@get-bb/plugin-sdk/host";
+import { sliceUtf16Head } from "@get-bb/plugin/host";
 
 type InferenceCompleteCommand = CodexAiCompleteInput;
 type VoiceTranscribeCommand = CodexAiTranscribeInput;
@@ -598,10 +598,12 @@ async function readResponseTextFromSse(
         throw codexResponseTooLargeError();
       }
 
-      buffer += decoder.decode(chunk.value, { stream: true });
+      const text = decoder.decode(chunk.value, { stream: true });
+      buffer += text;
       if (buffer.length > args.maxEventChars) {
         throw codexResponseTooLargeError();
       }
+      if (!text.includes("\n")) continue;
 
       let index = buffer.indexOf("\n\n");
       while (index !== -1) {

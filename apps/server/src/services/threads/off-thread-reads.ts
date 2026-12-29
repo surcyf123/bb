@@ -1,4 +1,5 @@
 import { Worker } from "node:worker_threads";
+import type { ConversationOutlineRewriteGenerations } from "@bb/db";
 import type { Thread } from "@bb/domain";
 import type { ThreadConversationOutlineResponse } from "@bb/server-contract";
 import type { ServerLogger } from "../../types.js";
@@ -34,7 +35,7 @@ export interface OffThreadHistoryState {
   compactions: number;
   rewriteGeneration: number;
   rewrites: number;
-  structuralGeneration: number;
+  outlineGenerations: ConversationOutlineRewriteGenerations;
 }
 
 export type OffThreadReadRequest =
@@ -100,14 +101,14 @@ export function forgetOffThreadHistory(threadId: string): void {
 export function offThreadHistoryState(
   threadId: string,
   rewriteGeneration: number,
-  structuralGeneration: number,
+  outlineGenerations: ConversationOutlineRewriteGenerations,
 ): OffThreadHistoryState {
   const counts = historyCountsByThreadId.get(threadId);
   return {
     compactions: counts?.compactions ?? 0,
     rewriteGeneration,
     rewrites: counts?.rewrites ?? 0,
-    structuralGeneration,
+    outlineGenerations,
   };
 }
 

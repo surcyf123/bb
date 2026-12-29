@@ -24,6 +24,7 @@ import { OptionPicker } from "@bb/shared-ui/option-picker";
 import { ThreadUnarchiveButton } from "@bb/shared-ui/thread-unarchive-button";
 import DirectoryRow from "../thread-info/directory-row";
 import EnvironmentRow from "../thread-info/environment-row";
+import MachineRow from "../thread-info/machine-row";
 import ParentRow from "../thread-info/parent-row";
 import ThreadStorageSection from "../thread-info/thread-storage-section";
 
@@ -92,9 +93,11 @@ function ProjectRow({ projectId }: ExperimentalThreadInfoProps) {
 
 function EnvironmentProvisioningFailureRow({
   threadId,
+  environment,
 }: ExperimentalThreadInfoProps) {
   const { thread } = useThread(threadId);
   if (
+    environment !== null ||
     thread === null ||
     thread.runtime.failure !== "provisioning" ||
     thread.environmentId !== null
@@ -229,12 +232,12 @@ function RelatedThreadsSection({
   );
 }
 
-function ChildThreadsSection({
-  projectId,
-  threadId,
-}: ExperimentalThreadInfoProps) {
+function ChildThreadsSection({ threadId }: ExperimentalThreadInfoProps) {
   const { threads } = useSidebarThreads({
-    experimental_projectFilter: { projectId, parentThreadId: threadId },
+    experimental_projectFilter: {
+      projectId: undefined,
+      parentThreadId: threadId,
+    },
   });
   const children = threads.filter(
     (thread) => thread.originKind === null && !thread.isHidden,
@@ -266,6 +269,7 @@ export default {
   DirectoryRow,
   EnvironmentProvisioningFailureRow,
   EnvironmentRow,
+  MachineRow,
   ForksSection,
   ParentNotificationsRow,
   ParentRow,

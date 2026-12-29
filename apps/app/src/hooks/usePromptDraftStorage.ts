@@ -53,8 +53,11 @@ function readPromptDraft(storageKey: string | null): PromptDraftState {
     return promptDraftCache.get(storageKey)?.draft ?? EMPTY_PROMPT_DRAFT;
   }
 
-  const rawValue = window.localStorage.getItem(storageKey);
   const cachedEntry = promptDraftCache.get(storageKey);
+  const rawValue = readStoredPromptDraftValue(
+    storageKey,
+    cachedEntry?.rawValue,
+  );
   if (cachedEntry && cachedEntry.rawValue === rawValue) {
     return cachedEntry.draft;
   }
@@ -113,11 +116,14 @@ function persistPromptDraftCache(storageKey: string): boolean {
   }
 }
 
-function readStoredPromptDraftValue(storageKey: string): string | null {
+function readStoredPromptDraftValue(
+  storageKey: string,
+  fallback: string | null = null,
+): string | null {
   try {
     return window.localStorage.getItem(storageKey);
   } catch {
-    return null;
+    return fallback;
   }
 }
 
@@ -248,6 +254,21 @@ function getPromptDraftStorageKey(scope: PromptDraftScope): string {
   return `${PROMPT_DRAFT_STORAGE_PREFIX}-${normalizedProjectId}-${normalizedThreadId}-${PROMPT_DRAFT_STORAGE_VERSION}`;
 }
 
+export function insertDraftAttachment(
+  draft: PromptDraftState,
+  attachment: PromptDraftAttachment,
+  followingPaths?: readonly string[],
+): PromptDraftState {
+  if (draft.attachments.some((item) => item.path === attachment.path))
+    return draft;
+  const attachments = [...draft.attachments];
+  const index = attachments.findIndex((item) =>
+    followingPaths?.includes(item.path),
+  );
+  attachments.splice(index < 0 ? attachments.length : index, 0, attachment);
+  return { ...draft, attachments };
+}
+
 export interface PromptDraftController {
   storageKey: string;
   getCurrent: () => PromptDraftState;
@@ -258,7 +279,10 @@ export interface PromptDraftController {
     nextMentions: PromptTextMention[],
   ) => void;
   setAttachments: (attachments: PromptDraftAttachment[]) => void;
-  addAttachment: (attachment: PromptDraftAttachment) => void;
+  addAttachment: (
+    attachment: PromptDraftAttachment,
+    followingPaths?: readonly string[],
+  ) => void;
   updateAttachments: (
     update: (attachments: PromptDraftAttachment[]) => PromptDraftAttachment[],
   ) => void;
@@ -314,17 +338,14 @@ function createPromptDraftController(
         attachments,
       });
     },
-    addAttachment: (attachment) => {
+    addAttachment: (attachment, followingPaths) => {
       const currentDraft = readPromptDraft(storageKey);
-      const alreadyExists = currentDraft.attachments.some(
-        (existingAttachment) => existingAttachment.path === attachment.path,
+      const next = insertDraftAttachment(
+        currentDraft,
+        attachment,
+        followingPaths,
       );
-      if (alreadyExists) return;
-
-      writePromptDraft(storageKey, {
-        ...currentDraft,
-        attachments: [...currentDraft.attachments, attachment],
-      });
+      if (next !== currentDraft) writePromptDraft(storageKey, next);
     },
     updateAttachments: (update) => {
       const currentDraft = readPromptDraft(storageKey);

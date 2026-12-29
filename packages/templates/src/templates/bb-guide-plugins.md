@@ -94,6 +94,14 @@ under `<bb-data-dir>/plugins/<id>/` (SQLite database, secrets, logs).
                                  host-worker failures
   bb plugin run <id> [args...]   Run a plugin command explicitly (also works
                                  when a core command owns its name)
+  bb plugin services [--json]    Services that plugins provide to each other:
+                                 the plugins that can provide each one and the
+                                 active one
+  bb plugin use <service> <plugin-id>
+                                 Choose which plugin provides a service.
+                                 `default` goes back to bb's choice
+  bb plugin call <service> <member>
+                                 Call a method or read a state of a service
   bb plugin token <id> [--rotate]  Print the token for a plugin's
                                  token-authenticated HTTP routes; --rotate
                                  replaces it
@@ -221,6 +229,13 @@ Each bundled plugin documents its commands and behavior in its own skill.
 - Tasks (official, `bb plugin install tasks`): a task tracker with agent
   delegation. `bb tasks show|list|comment|update|attach`, and
   `bb tasks --help` for the rest; see the `tasks` skill.
+- AI services (builtin): picks which AI service writes thread titles and
+  commit messages and turns speech into text. `bb settings ai-services`; turning
+  it off turns off all three. Another plugin can take its place:
+  `bb plugin use ai-services <plugin-id>`.
+- Task dependencies (builtin, off by default): says which tasks block which on
+  the task page and in the lists. Needs Tasks.
+  `bb task-dependencies show|add|remove`; see the `task-dependencies` skill.
 - Modal sandboxes (official, `bb plugin install environment-modal-sandbox`):
   reusable Modal cloud machines. `bb modal account inspect`,
   `bb machine create --provider modal-sandbox`, and `bb modal image|sandbox`;
@@ -394,21 +409,34 @@ version tags such as `v1` and `v1.2.3` are always the literal tag.
 
 Authoring a plugin
 
-  bb plugin new <name>           Scaffold ./bb-plugin-<name> (backend, sidebar
+  bb plugin new <name> [--preview-api]
+                                 Scaffold ./bb-plugin-<name> (backend, sidebar
                                  page, `bb <name>` command, skill) and install
-                                 its npm dependencies; no server required
+                                 its npm dependencies; no server required.
+                                 --preview-api starts on @get-bb/plugin, the
+                                 new API, instead of @get-bb/plugin-sdk
+  bb plugin doctor [path] [--json]  Check local entries, dependency placement
+                                 and version floors
+  bb plugin graph [--json]       Show active and waiting plugins, and the
+                                 services they provide, need and lack
+  bb plugin graph --legacy       Filter to explicit @bb/legacy dependencies
   bb plugin install .            Register the directory in place
   bb plugin dev [path]           Watch sources, rebuild, and reload the
                                  installed plugin on every save
   bb plugin build [path]         Compile the plugin into dist/; no server
                                  required
-  bb plugin types [path] [--check]  Sync the plugin's SDK and shimmed-package
-                                 type pins to this bb; keep the SDK in
-                                 dependencies when an entry needs its own
-                                 SDK install; --check reports stale pins
-                                 and the wrong dependency field
+  bb plugin types [path] [--check]  Sync the plugin's @get-bb/plugin, SDK and
+                                 shimmed-package versions to this bb, put
+                                 each in the right dependency field and
+                                 raise a low engines.bbPluginSdk; --check
+                                 only reports what is out of date
   bb plugin migrate [path] [--yes]  Move a plugin that vendors types/ to the
                                  @get-bb/plugin-sdk npm package
+  bb plugin migrate --api [path] [--yes] [--json]
+                                 Move a V1 plugin to the new API preview:
+                                 add the package, rewrite component imports
+                                 that only changed name, and list every other
+                                 call as file:line with its replacement
   bb plugin publish --check [dir] [--source github|npm] [--offline] [--json]
                                  Check a plugin against the public
                                  marketplace's listing rules and print the
@@ -416,6 +444,63 @@ Authoring a plugin
                                  tags, or publishes; exits 1 on errors.
                                  --offline skips the live catalog, GitHub,
                                  and npm lookups
+
+The new plugin API (preview)
+
+`bb plugin new` writes plugins on @get-bb/plugin-sdk (the bb.* API), and that is
+what to use. The next API, @get-bb/plugin, is a preview that still changes; try
+it with --preview-api. A plugin names the services it needs, bb puts each one on
+ctx, and bb removes everything the plugin did when it stops:
+
+  import { Threads } from "@get-bb/plugin";
+  import { definePlugin } from "@get-bb/plugin/server";
+
+  export default definePlugin({
+    inject: [Threads],
+    settings: { text: { type: "string", label: "Text", default: "Continue" } },
+    apply(ctx) {
+      ctx.on("threads/idle", ({ thread }) =>
+        ctx.threads.send(thread.id, ctx.settings.text));
+    },
+  });
+
+  inject      services to wait for. optional plus ctx.inject([X], child => …)
+              uses a service only while it is available
+  settings    a change applies the plugin again. live: true reads the new
+              value in place; required: true waits until it has a value
+  ctx.on      listen to an event, or answer a hook such as
+              threads/beforeDispatch
+  ctx.effect  start work once this version is live; return the cleanup
+  ctx.provide implement a service listed in provides
+  also        ctx.signal, ctx.log, ctx.pluginId
+
+A plugin provides its own service with a contract that other plugins import:
+
+  export const Notes = defineService("notes", {
+    text: state({ id: z.string(), output: z.string() }),
+    write: method({ id: z.string(), input: z.object({ text: z.string() }) }),
+    written: event(z.object({ id: z.string() })),
+  });
+
+Members are method, state, event, hook, slot (a place in your page) and local
+(an in-process call). A member with an id takes it first. Followers of a
+state read again when the provider calls refresh. Throw Refusal to say no
+with a code and a message. A service with { on: "host" } runs on each
+connected machine and takes the machine ID first.
+
+App entries use definePlugin from @get-bb/plugin/app, with useService,
+useObserve, useMutation, useRefresh and Outlet. bb's components are in
+@get-bb/plugin/ui, and in @get-bb/plugin/experimental-ui while they may still
+change. Services that may still change are in @get-bb/plugin/experimental.
+Test with startPlugin and fakeService from @get-bb/plugin/testing.
+
+Declare @get-bb/plugin in dependencies, because Git installs leave out
+devDependencies, and set engines.bbPluginSdk to >=0.6.330. Doctor, build and
+publish --check test both.
+
+Plugins on the bb.* API and on the @get-bb/plugin-sdk/next preview keep
+working without a rebuild. `bb plugin graph` shows which services every
+server entry provides, needs and lacks; plugins.list in the SDK has the same.
 
 Getting listed on bb-community is self-service; there is no pull request.
 Fill in `bbMarketplace` (a category, recommended; secondaryCategories and
@@ -434,6 +519,16 @@ testing, and getting listed) is the built-in `bb-plugin-authoring`
 skill; in a checkout it lives under plugins/bb-guide/skills/bb-plugin-authoring/.
 `plugins/` holds every bundled plugin and `examples/plugins/` holds reference
 plugins.
+
+## Use plugin services
+
+A plugin can provide services that other plugins, the app and the CLI call. `bb plugin services [--json]` lists each service with its version, its members, the plugins that can provide it and the active one. A plugin that waits for a missing service or setting, or stands by because another plugin is active, says so in `bb plugin list`.
+
+A plugin also waits when the provider's version of the service does not fit: `Waiting for tasks ^2.1 (found 1.4)`. Update the provider, or choose another one. When several plugins provide a service and none is in use, bb does not pick one: `Waiting for tasks (choose acme-tasks or tasks-lite)`.
+
+`bb plugin use <service> <plugin-id>` chooses the provider and restarts the plugins that use the service. Every plugin keeps its old version if one of them fails to start. The choice survives restarts; `bb plugin use <service> default` clears it.
+
+`bb plugin call <service> <member> [--id <id>] [--input <json> | --input-file <json-path>] [--host <machine-id>]` calls a method or reads a state and prints the result as JSON. Pass `--id` when the member takes an ID, such as `bb plugin call provider-retry decision --id <thread-id>`. A service that runs on machines needs `--host`. SDK: `plugins.listServices()`, `plugins.chooseService({ service, pluginId })` and `plugins.callService({ service, member, id, input, hostId })`.
 
 ## Inspect plugin RPC
 

@@ -1,10 +1,21 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { experimental_THREAD_INFO_SECTION_GROUPS } from "@get-bb/plugin-sdk/app";
-import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
+import { THREAD_INFO_SECTION_GROUPS } from "@get-bb/plugin/experimental-ui";
+import { loadPluginApp } from "@get-bb/plugin/testing/app";
+import { renderSlot } from "@get-bb/plugin/testing/app";
 import { availableIn, overrideLabel, planAudience } from "./src/access-text.js";
-import { addressLabel, nameFromAddress } from "./src/settings-text.js";
+import {
+  addressLabel,
+  nameFromAddress,
+  signInCallbackOrigin,
+} from "./src/settings-text.js";
+import {
+  ACCESS_CHANGED,
+  SIGN_IN_CHANGED,
+  gatewayMethod,
+  gatewayRpc,
+} from "./src/testing/gateway-app.js";
 
 Element.prototype.scrollIntoView ??= function scrollIntoView() {};
 globalThis.ResizeObserver ??= class {
@@ -13,15 +24,23 @@ globalThis.ResizeObserver ??= class {
   disconnect(): void {}
 };
 
-const app = await loadPluginApp(() => import("./app"));
+const app = await loadPluginApp(() => import("./app"), {
+  pluginId: "bb--mcp-gateway",
+});
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 const linear = {
   id: "mcpc_linear",
   slug: "linear",
   name: "Linear",
+  transport: "http" as const,
   url: "https://mcp.linear.app/mcp",
+  command: null,
+  launch: null,
   era: "auto" as const,
   enabled: true,
   homeProjectId: null as string | null,
@@ -31,6 +50,11 @@ const linear = {
   createdAt: 1,
   updatedAt: 1,
   signIn: null,
+  needsSignIn: false,
+  signInEndedAt: null as number | null,
+  machine: null,
+  authorizationServer: null,
+  organization: null,
   projects: [] as { projectId: string; enabled: boolean }[],
 };
 const figma = {
@@ -80,7 +104,9 @@ describe("Settings: connections", () => {
       section(),
       {},
       {
-        rpc: { "connections.list": () => ({ connections: [], projects: [] }) },
+        rpc: gatewayRpc({
+          connectionsList: () => ({ connections: [], projects: [] }),
+        }),
       },
     );
     await slot.findByText(/No connections yet/u);
@@ -91,17 +117,17 @@ describe("Settings: connections", () => {
       section(),
       {},
       {
-        rpc: {
-          "connections.list": () => ({
+        rpc: gatewayRpc({
+          connectionsList: () => ({
             connections: [linear, figma],
             projects: [],
           }),
-          "connections.test": () => ({
+          connectionsTest: () => ({
             ok: false,
             reason: "unreachable",
             error: "fetch failed",
           }),
-        },
+        }),
       },
     );
     await slot.findByText("Linear");
@@ -114,19 +140,357 @@ describe("Settings: connections", () => {
     expect(slot.getAllByText("Off until turned on").length).toBeGreaterThan(0);
   });
 
+  it("adds a local command only after showing exactly what runs, then asks who can use it", async () => {
+    const calls: { method: string; input: unknown }[] = [];
+    const spec = {
+      hostId: "host_bee",
+      command: "/usr/bin/npx",
+      args: ["-y", "@playwright/mcp@0.0.41", "--headless", "my dir"],
+      cwd: "/srv/work",
+      env: ["PW_TOKEN"],
+    };
+    const files = {
+      ...linear,
+      id: "mcpc_files",
+      slug: "playwright",
+      name: "Playwright",
+      transport: "stdio" as const,
+      url: "",
+      command: spec,
+      headerNames: [],
+      enabled: false,
+      launch: {
+        digest: "d".repeat(64),
+        approved: true,
+        approvedBy: "user:settings",
+        approvedAt: 1,
+        missingValues: [],
+        running: 1,
+        startedAt: 1,
+        lastExit: null,
+        retryAt: null,
+      },
+    };
+    const slot = renderSlot(
+      section(),
+      {},
+      {
+        rpc: gatewayRpc({
+          connectionsList: () => ({ connections: [], projects: [] }),
+          importsMachines: () => ({
+            machines: [{ id: "host_bee", name: "bee", status: "connected" }],
+            defaultId: "host_bee",
+          }),
+          connectionsReviewCommand: (input) => {
+            calls.push({ method: "review", input });
+            return {
+              spec,
+              digest: "d".repeat(64),
+              machine: "bee",
+              commandLine:
+                "/usr/bin/npx -y @playwright/mcp@0.0.41 --headless 'my dir'",
+              warnings: [
+                "npx downloads @playwright/mcp@0.0.41 before it runs.",
+              ],
+            };
+          },
+          connectionsAddCommand: (input) => {
+            calls.push({ method: "add", input });
+            return { connection: files, probe: { ...reached, toolCount: 21 } };
+          },
+          connectionsUpdate: (input) => {
+            calls.push({ method: "update", input });
+            return { connection: { ...files, enabled: true } };
+          },
+          connectionsLogs: () => ({ lines: ["[bb] started"] }),
+          toolsList: () => ({ tools: [], failed: [] }),
+        }),
+      },
+    );
+    fireEvent.click(
+      await slot.findByRole("button", { name: "Add connection" }),
+    );
+    const tab = slot.getByRole("tab", { name: "Local command" });
+    fireEvent.mouseDown(tab);
+    fireEvent.click(tab);
+    fireEvent.change(slot.getByLabelText("Command"), {
+      target: { value: "npx -y @playwright/mcp@0.0.41 --headless $HOME" },
+    });
+    await waitFor(() =>
+      expect((slot.getByLabelText("Runs on") as HTMLSelectElement).value).toBe(
+        "host_bee",
+      ),
+    );
+    fireEvent.click(slot.getByRole("button", { name: "Continue" }));
+    await slot.findByText(/without a shell, so \$ means nothing/u);
+    expect(calls).toEqual([]);
+    fireEvent.change(slot.getByLabelText("Command"), {
+      target: { value: "npx -y @playwright/mcp@0.0.41 --headless 'my dir'" },
+    });
+    fireEvent.click(slot.getByText("Working directory and environment"));
+    fireEvent.change(await slot.findByLabelText("Working directory"), {
+      target: { value: "/srv/work" },
+    });
+    fireEvent.click(slot.getByRole("button", { name: "Add variable" }));
+    fireEvent.change(slot.getByLabelText("Variable 1 name"), {
+      target: { value: "PW_TOKEN" },
+    });
+    fireEvent.change(slot.getByLabelText("Variable 1 value"), {
+      target: { value: "pw-s3cret" },
+    });
+    expect(slot.getByLabelText("Variable 1 value").getAttribute("type")).toBe(
+      "password",
+    );
+    fireEvent.click(slot.getByRole("button", { name: "Continue" }));
+    await slot.findByText("Run this command on bee?");
+    expect(calls).toEqual([
+      {
+        method: "review",
+        input: {
+          hostId: "host_bee",
+          command: "npx",
+          args: ["-y", "@playwright/mcp@0.0.41", "--headless", "my dir"],
+          cwd: "/srv/work",
+          env: ["PW_TOKEN"],
+        },
+      },
+    ]);
+    slot.getByText(/This approval covers exactly what is shown/u);
+    slot.getByText(/npx downloads/u);
+    fireEvent.click(slot.getByRole("button", { name: "Approve and run" }));
+    await slot.findByText("Started on bee · 21 tools");
+    expect(calls[1]).toEqual({
+      method: "add",
+      input: {
+        connection: {
+          name: "npx",
+          command: spec,
+          env: { PW_TOKEN: "pw-s3cret" },
+          enabled: false,
+        },
+        approveDigest: "d".repeat(64),
+      },
+    });
+    expect(slot.container.textContent).not.toContain("pw-s3cret");
+    fireEvent.click(slot.getByRole("button", { name: "Add connection" }));
+    await slot.findByText("Running");
+    expect(calls[2]).toMatchObject({
+      method: "update",
+      input: { connection: "mcpc_files", update: { enabled: true } },
+    });
+    slot.getByText("Every value is set. Values are never shown.");
+  });
+
+  it("shows a local command's page, approves the digest it shows, and does not start it from the list", async () => {
+    const calls: { method: string; input: unknown }[] = [];
+    const spec = {
+      hostId: "host_bee",
+      command: "/usr/bin/node",
+      args: ["server.js"],
+      cwd: null,
+      env: ["API_KEY"],
+    };
+    const waiting = {
+      ...linear,
+      id: "mcpc_files",
+      slug: "files",
+      name: "Files",
+      transport: "stdio" as const,
+      url: "",
+      command: spec,
+      headerNames: [],
+      launch: {
+        digest: "e".repeat(64),
+        approved: false,
+        approvedBy: null,
+        approvedAt: null,
+        missingValues: ["API_KEY"],
+        running: 0,
+        startedAt: null,
+        lastExit: { code: 1, signal: null, error: null, at: 1 },
+        retryAt: null,
+      },
+    };
+    const slot = renderSlot(
+      section(),
+      {},
+      {
+        rpc: gatewayRpc({
+          connectionsList: () => ({ connections: [waiting], projects: [] }),
+          connectionsTest: (input) => {
+            calls.push({ method: "test", input });
+            return reached;
+          },
+          importsMachines: () => ({
+            machines: [{ id: "host_bee", name: "bee", status: "connected" }],
+            defaultId: "host_bee",
+          }),
+          connectionsApproveLaunch: (input) => {
+            calls.push({ method: "approve", input });
+            return {
+              connection: {
+                ...waiting,
+                launch: { ...waiting.launch, approved: true },
+              },
+              probe: reached,
+            };
+          },
+          connectionsSetEnvValues: (input) => {
+            calls.push({ method: "values", input });
+            return {
+              connection: {
+                ...waiting,
+                launch: { ...waiting.launch, missingValues: [] },
+              },
+            };
+          },
+          connectionsLogs: () => ({
+            lines: [
+              "[bb] started",
+              "listening on stdio",
+              "[bb] exited with code 1",
+            ],
+          }),
+          toolsList: (input) => {
+            calls.push({ method: "tools", input });
+            return { tools: [], failed: [] };
+          },
+        }),
+      },
+    );
+    await slot.findByText("Needs approval");
+    slot.getByText("/usr/bin/node server.js");
+    expect(calls).toEqual([]);
+    fireEvent.click(slot.getByRole("button", { name: /Open Files/u }));
+    await slot.findByText("Not approved: it runs only after you approve it.", {
+      exact: false,
+    });
+    slot.getByText("Missing: API_KEY.");
+    fireEvent.click(slot.getByRole("button", { name: "Enter values" }));
+    fireEvent.change(slot.getByLabelText("API_KEY"), {
+      target: { value: "k-s3cret" },
+    });
+    fireEvent.click(slot.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(calls).toContainEqual({
+        method: "values",
+        input: { connection: "mcpc_files", values: { API_KEY: "k-s3cret" } },
+      }),
+    );
+    fireEvent.click(slot.getByRole("button", { name: "Approve and run…" }));
+    await slot.findByText("Run this command on bee?");
+    fireEvent.click(slot.getByRole("button", { name: "Approve and run" }));
+    await waitFor(() =>
+      expect(calls).toContainEqual({
+        method: "approve",
+        input: { connection: "mcpc_files", digest: "e".repeat(64) },
+      }),
+    );
+    fireEvent.click(slot.getByText("Output and exits"));
+    await slot.findByText(/listening on stdio/u);
+    expect(slot.container.textContent).not.toContain("k-s3cret");
+    expect(calls.some((call) => call.method === "test")).toBe(false);
+    expect(calls.some((call) => call.method === "tools")).toBe(false);
+    const toolsTab = slot.getByRole("tab", { name: "Tools" });
+    fireEvent.mouseDown(toolsTab);
+    fireEvent.click(toolsTab);
+    await waitFor(() =>
+      expect(calls).toContainEqual({
+        method: "tools",
+        input: { connection: "mcpc_files" },
+      }),
+    );
+  });
+
+  it("says a local command's machine is offline, and shows the real state once it is back", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const local = {
+        ...linear,
+        id: "mcpc_local",
+        slug: "local",
+        name: "Local tools",
+        transport: "stdio" as const,
+        url: "",
+        command: {
+          hostId: "host_bee",
+          command: "/usr/bin/node",
+          args: ["server.mjs"],
+          cwd: null,
+          env: [],
+        },
+        headerNames: [],
+        launch: {
+          digest: "d".repeat(64),
+          approved: true,
+          approvedBy: "user:settings",
+          approvedAt: 1,
+          missingValues: [],
+          running: 1,
+          startedAt: 1,
+          lastExit: null,
+          retryAt: null,
+        },
+      };
+      let status: "connected" | "disconnected" = "disconnected";
+      let lists = 0;
+      let asked = 0;
+      const slot = renderSlot(
+        section(),
+        {},
+        {
+          rpc: gatewayRpc({
+            connectionsList: () => {
+              lists += 1;
+              return { connections: [local], projects: [] };
+            },
+            importsMachines: () => {
+              asked += 1;
+              return {
+                machines: [{ id: "host_bee", name: "bee", status }],
+                defaultId: "host_bee",
+              };
+            },
+          }),
+        },
+      );
+      await slot.findByText("Machine offline");
+      expect(slot.queryByText("Running")).toBeNull();
+      fireEvent.click(slot.getByRole("button", { name: "Open Local tools" }));
+      await slot.findByText(
+        "bee is offline. bb starts the command when the machine is back.",
+      );
+      const listedBefore = lists;
+      const askedBefore = asked;
+
+      status = "connected";
+      vi.advanceTimersByTime(15_000);
+      await slot.findByText("Running");
+      expect(slot.queryByText("Machine offline")).toBeNull();
+      expect(asked).toBeGreaterThan(askedBefore);
+      await waitFor(() => expect(lists).toBeGreaterThan(listedBefore));
+
+      const settled = asked;
+      vi.advanceTimersByTime(60_000);
+      expect(asked).toBe(settled);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("adds a server with a sealed header and opens its page", async () => {
     const added: unknown[] = [];
     const slot = renderSlot(
       section(),
       {},
       {
-        rpc: {
-          "connections.list": () => ({ connections: [], projects: [] }),
-          "connections.add": (input) => {
+        rpc: gatewayRpc({
+          connectionsList: () => ({ connections: [], projects: [] }),
+          connectionsAdd: (input) => {
             added.push(input);
             return { connection: linear, probe: reached };
           },
-          "tools.list": () => ({
+          toolsList: () => ({
             tools: [
               {
                 name: "linear__create_issue",
@@ -140,7 +504,7 @@ describe("Settings: connections", () => {
             ],
             failed: [],
           }),
-        },
+        }),
       },
     );
     fireEvent.click(
@@ -181,12 +545,12 @@ describe("Settings: connections", () => {
       section(),
       {},
       {
-        rpc: {
-          "connections.list": () => ({ connections: [], projects: [] }),
-          "connections.add": () => {
+        rpc: gatewayRpc({
+          connectionsList: () => ({ connections: [], projects: [] }),
+          connectionsAdd: () => {
             throw new Error('a connection named "linear" already exists');
           },
-        },
+        }),
       },
     );
     fireEvent.click(
@@ -207,19 +571,19 @@ describe("Settings: connections", () => {
       section(),
       {},
       {
-        rpc: {
-          "connections.list": () => ({ connections: [linear], projects: [] }),
-          "connections.test": () => reached,
-          "tools.list": () => ({ tools: [], failed: [] }),
-          "connections.update": (input) => {
+        rpc: gatewayRpc({
+          connectionsList: () => ({ connections: [linear], projects: [] }),
+          connectionsTest: () => reached,
+          toolsList: () => ({ tools: [], failed: [] }),
+          connectionsUpdate: (input) => {
             calls.push(["update", input]);
             return { connection: { ...linear, enabled: false } };
           },
-          "connections.remove": (input) => {
+          connectionsRemove: (input) => {
             calls.push(["remove", input]);
             return { removed: linear.id };
           },
-        },
+        }),
       },
     );
     fireEvent.click(await slot.findByRole("button", { name: "Open Linear" }));
@@ -267,6 +631,7 @@ const signedIn = {
   renews: true,
   signedInAt: 1_900_000_000_000,
   needsMoreAccess: false,
+  organization: false,
 };
 const needsSignIn = {
   ok: false as const,
@@ -275,6 +640,273 @@ const needsSignIn = {
 };
 const AUTHORIZE =
   "https://auth.notes.example/authorize?state=abc&code_challenge=xyz";
+
+describe("Settings: signing in as a machine", () => {
+  const machine = {
+    clientId: "bb-machine",
+    kind: "secret" as const,
+    issuer: "https://auth.notes.example",
+    setAt: 1_900_000_000_000,
+    refusedAt: null as number | null,
+    hasToken: true,
+  };
+
+  function machineWorld(
+    initial: typeof machine | null,
+    extra: Record<string, (input: unknown) => unknown> = {},
+  ) {
+    const state = { machine: initial };
+    const slot = renderSlot(
+      section(),
+      {},
+      {
+        rpc: gatewayRpc({
+          connectionsList: () => ({
+            connections: [
+              {
+                ...notes,
+                signIn: null,
+                needsSignIn: state.machine === null,
+                machine: state.machine,
+              },
+            ],
+            projects: [],
+          }),
+          connectionsTest: () =>
+            state.machine === null
+              ? needsSignIn
+              : state.machine.refusedAt === null
+                ? state.machine.hasToken
+                  ? reached
+                  : {
+                      ok: false,
+                      reason: "unreachable",
+                      error:
+                        "bb couldn't reach the sign-in server https://auth.notes.example to get a token: connect ECONNREFUSED 203.0.113.7:443. bb will try again on the next call.",
+                    }
+                : {
+                    ok: false,
+                    reason: "unreachable",
+                    error: "Notes refused bb's client credentials",
+                  },
+          toolsList: () => ({ tools: [], failed: [] }),
+          connectionsSetClientCredentials: (input) => {
+            const given = input as { clientId: string; privateKey?: string };
+            state.machine = {
+              ...machine,
+              clientId: given.clientId,
+              kind: given.privateKey === undefined ? "secret" : "key",
+            } as typeof machine;
+            return {
+              connection: notes.id,
+              ok: true,
+              state: "signed_in",
+              error: null,
+            };
+          },
+          connectionsSignOut: () => {
+            state.machine = null;
+            return { connection: notes.id, wasSignedIn: true, revoked: false };
+          },
+          ...extra,
+        }),
+        openUrl: () => true,
+      },
+    );
+    return { slot, state };
+  }
+
+  it("signs in with a client ID and secret, then shows only what was stored", async () => {
+    const { slot } = machineWorld(null);
+    fireEvent.click(await slot.findByRole("button", { name: "Open Notes" }));
+    await slot.findByText("Not set up");
+    fireEvent.click(slot.getByRole("button", { name: "Set up" }));
+    slot.getByText(/acts for bb, not for a person/u);
+    const save = slot.getByRole("button", { name: "Save and sign in" });
+    expect(save).toHaveProperty("disabled", true);
+    fireEvent.change(slot.getByLabelText("Client ID"), {
+      target: { value: " bb-machine " },
+    });
+    const secret = slot.getByLabelText("Client secret", { selector: "input" });
+    expect(secret.getAttribute("type")).toBe("password");
+    fireEvent.change(secret, { target: { value: "s3cret-value-123" } });
+    fireEvent.click(save);
+    await slot.findByText(
+      /^As bb \(client bb-machine\) · client secret stored .+$/u,
+    );
+    expect(
+      slot.rpcCalls.find(
+        (call) =>
+          call.method === gatewayMethod("connectionsSetClientCredentials"),
+      )?.input,
+    ).toEqual({
+      connection: notes.id,
+      clientId: "bb-machine",
+      secret: "s3cret-value-123",
+    });
+    await slot.findByText("Connected");
+    expect(slot.queryByRole("button", { name: "Sign in to Notes" })).toBeNull();
+    expect(document.body.innerHTML).not.toContain("s3cret-value-123");
+  });
+
+  it("takes a private key in a masked field", async () => {
+    const pem =
+      "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgE\n-----END PRIVATE KEY-----";
+    const { slot } = machineWorld(null);
+    fireEvent.click(await slot.findByRole("button", { name: "Open Notes" }));
+    fireEvent.click(await slot.findByRole("button", { name: "Set up" }));
+    fireEvent.change(slot.getByLabelText("Client ID"), {
+      target: { value: "bb-machine" },
+    });
+    fireEvent.click(slot.getByRole("radio", { name: "Private key" }));
+    const key = slot.getByLabelText("Private key", { selector: "textarea" });
+    expect(key.getAttribute("data-masked")).toBe("true");
+    fireEvent.click(slot.getByRole("button", { name: "Show Private key" }));
+    expect(key.getAttribute("data-masked")).toBeNull();
+    fireEvent.change(key, { target: { value: pem } });
+    fireEvent.click(slot.getByRole("button", { name: "Save and sign in" }));
+    await slot.findByText(/· private key stored /u);
+    expect(
+      slot.rpcCalls.find(
+        (call) =>
+          call.method === gatewayMethod("connectionsSetClientCredentials"),
+      )?.input,
+    ).toEqual({
+      connection: notes.id,
+      clientId: "bb-machine",
+      privateKey: pem,
+    });
+  });
+
+  it("says when the server did not accept what was stored", async () => {
+    const { slot } = machineWorld(null, {
+      connectionsSetClientCredentials: () => ({
+        connection: notes.id,
+        ok: false,
+        state: "refused",
+        error: "unknown client or wrong secret",
+      }),
+    });
+    fireEvent.click(await slot.findByRole("button", { name: "Open Notes" }));
+    fireEvent.click(await slot.findByRole("button", { name: "Set up" }));
+    fireEvent.change(slot.getByLabelText("Client ID"), {
+      target: { value: "bb-machine" },
+    });
+    fireEvent.change(
+      slot.getByLabelText("Client secret", { selector: "input" }),
+      { target: { value: "wrong" } },
+    );
+    fireEvent.click(slot.getByRole("button", { name: "Save and sign in" }));
+    expect((await slot.findByRole("alert")).textContent).toBe(
+      "Stored, but Notes did not accept them: unknown client or wrong secret",
+    );
+  });
+
+  it("asks which authorization server the machine sign-in is for when the server lists two", async () => {
+    const A = "https://auth.notes.example";
+    const B = "https://login.example/tenants/notes";
+    const { slot } = machineWorld(null, {
+      connectionsAuthorizationServers: () => ({
+        options: [
+          { url: A, label: A },
+          { url: B, label: B },
+        ],
+        current: null,
+        previous: null,
+        resourceName: null,
+      }),
+    });
+    fireEvent.click(await slot.findByRole("button", { name: "Open Notes" }));
+    fireEvent.click(await slot.findByRole("button", { name: "Set up" }));
+    await slot.findByText(
+      "Notes lists 2 authorization servers. Choose one for the machine sign-in.",
+    );
+    fireEvent.change(slot.getByLabelText("Client ID"), {
+      target: { value: "bb-machine" },
+    });
+    fireEvent.change(
+      slot.getByLabelText("Client secret", { selector: "input" }),
+      { target: { value: "s3cret" } },
+    );
+    const save = slot.getByRole("button", { name: "Save and sign in" });
+    expect((save as HTMLButtonElement).disabled).toBe(true);
+    expect(
+      slot
+        .getAllByRole("radio", { name: /^https/u })
+        .map((radio) => radio.getAttribute("aria-checked")),
+    ).toEqual(["false", "false"]);
+    fireEvent.click(slot.getByRole("radio", { name: B }));
+    expect((save as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(save);
+    await waitFor(() =>
+      expect(
+        slot.rpcCalls.find(
+          (call) =>
+            call.method === gatewayMethod("connectionsSetClientCredentials"),
+        )?.input,
+      ).toEqual({
+        connection: notes.id,
+        clientId: "bb-machine",
+        secret: "s3cret",
+        authorizationServer: B,
+      }),
+    );
+  });
+
+  it("says when bb could not reach the token endpoint, and shows that there is no token yet", async () => {
+    const { slot } = machineWorld(
+      { ...machine, hasToken: false },
+      {
+        connectionsSetClientCredentials: () => ({
+          connection: notes.id,
+          ok: false,
+          state: "no_token",
+          error:
+            "bb couldn't reach the sign-in server https://auth.notes.example to get a token: connect ECONNREFUSED 203.0.113.7:443. bb will try again on the next call.",
+        }),
+      },
+    );
+    fireEvent.click(await slot.findByRole("button", { name: "Open Notes" }));
+    await slot.findByText(
+      /^As bb \(client bb-machine\) · client secret stored .+ · no token yet$/u,
+    );
+    await slot.findByText("No token yet");
+    expect(slot.queryByText("Can't reach")).toBeNull();
+    fireEvent.click(slot.getByRole("button", { name: "Change credentials" }));
+    fireEvent.change(slot.getByLabelText("Client ID"), {
+      target: { value: "bb-machine" },
+    });
+    fireEvent.change(
+      slot.getByLabelText("Client secret", { selector: "input" }),
+      { target: { value: "right" } },
+    );
+    fireEvent.click(slot.getByRole("button", { name: "Save and sign in" }));
+    const alert = (await slot.findByRole("alert")).textContent ?? "";
+    expect(alert).toBe(
+      "Stored, but bb couldn't reach the sign-in server https://auth.notes.example to get a token: connect ECONNREFUSED 203.0.113.7:443. bb will try again on the next call.",
+    );
+    expect(alert).not.toContain("did not accept");
+  });
+
+  it("shows refused credentials in the list and on the page, and forgets them", async () => {
+    const { slot } = machineWorld({ ...machine, refusedAt: 1_900_000_360_000 });
+    await slot.findByText("Credentials refused");
+    fireEvent.click(slot.getByRole("button", { name: "Open Notes" }));
+    const refused = await slot.findAllByText(
+      /^The server refused bb's client credentials on .+\. Enter new ones\.$/u,
+    );
+    expect(refused).toHaveLength(1);
+    slot.getByText(/^As bb \(client bb-machine\) · client secret stored /u);
+    slot.getByRole("button", { name: "Change credentials" });
+    fireEvent.click(slot.getByRole("button", { name: "Forget" }));
+    await slot.findByText("Not set up");
+    expect(
+      slot.rpcCalls.find(
+        (call) => call.method === gatewayMethod("connectionsSignOut"),
+      )?.input,
+    ).toEqual({ connection: notes.id });
+  });
+});
 
 describe("Settings: signing in", () => {
   function signInWorld(
@@ -289,22 +921,22 @@ describe("Settings: signing in", () => {
       section(),
       {},
       {
-        rpc: {
-          "connections.list": () => ({
+        rpc: gatewayRpc({
+          connectionsList: () => ({
             connections: [
               { ...notes, signIn: state.signedIn ? state.signIn : null },
             ],
             projects: [],
           }),
-          "connections.test": () => (state.signedIn ? reached : needsSignIn),
-          "tools.list": () => ({ tools: [], failed: [] }),
-          "connections.signIn": () => ({
+          connectionsTest: () => (state.signedIn ? reached : needsSignIn),
+          toolsList: () => ({ tools: [], failed: [] }),
+          connectionsSignIn: () => ({
             status: "open",
             authorizationUrl: AUTHORIZE,
             expiresAt: 2_000_000_000_000,
           }),
           ...extra,
-        },
+        }),
         openUrl: () => true,
       },
     );
@@ -315,6 +947,55 @@ describe("Settings: signing in", () => {
     const { slot } = signInWorld();
     await slot.findByText("Needs sign-in");
     expect(slot.queryByText("Can't reach")).toBeNull();
+  });
+
+  it("shows a sign-in that ended before any call, in the list and on the page", async () => {
+    const state = { ended: false };
+    const slot = renderSlot(
+      section(),
+      {},
+      {
+        rpc: gatewayRpc({
+          connectionsList: () => ({
+            connections: [
+              {
+                ...notes,
+                signIn: state.ended ? null : signedIn,
+                needsSignIn: state.ended,
+                signInEndedAt: state.ended ? 1_900_000_360_000 : null,
+              },
+            ],
+            projects: [],
+          }),
+          connectionsTest: () => reached,
+          toolsList: () => ({ tools: [], failed: [] }),
+        }),
+        openUrl: () => true,
+      },
+    );
+    await slot.findByText("Connected");
+    state.ended = true;
+    await slot.emitRealtime(SIGN_IN_CHANGED, {
+      connectionId: notes.id,
+      outcome: "ended",
+      message: null,
+    });
+    await slot.findByText("Needs sign-in");
+    expect(slot.queryByText("Connected")).toBeNull();
+    await waitFor(() =>
+      expect(
+        slot.rpcCalls.filter(
+          (call) => call.method === gatewayMethod("connectionsTest"),
+        ),
+      ).toHaveLength(2),
+    );
+
+    fireEvent.click(slot.getByRole("button", { name: "Open Notes" }));
+    await slot.findByText(/^The sign-in ended on .+\. Sign in again\.$/u);
+    await slot.findByText("The sign-in ended. Sign in again.");
+    const again = await slot.findByRole("button", { name: "Sign in to Notes" });
+    expect(again.className).toContain("whitespace-normal");
+    expect(again.className).toContain("max-w-full");
   });
 
   it("stops showing a sign-in the server no longer accepts", async () => {
@@ -334,7 +1015,7 @@ describe("Settings: signing in", () => {
 
   it("opens the sign-in page, waits, and shows the result", async () => {
     const { slot, state } = signInWorld({
-      "connections.signOut": () => {
+      connectionsSignOut: () => {
         state.signedIn = false;
         return { connection: notes.id, wasSignedIn: true, revoked: true };
       },
@@ -348,13 +1029,15 @@ describe("Settings: signing in", () => {
     await slot.findByText("Finish signing in in the tab that opened.");
     expect(slot.navigateCalls).toEqual([{ method: "openUrl", url: AUTHORIZE }]);
     expect(
-      slot.rpcCalls.find((call) => call.method === "connections.signIn")?.input,
+      slot.rpcCalls.find(
+        (call) => call.method === gatewayMethod("connectionsSignIn"),
+      )?.input,
     ).toEqual({ connection: "mcpc_notes", origin: window.location.origin });
     expect(
       slot.getByText("Open the sign-in page again").getAttribute("href"),
     ).toBe(AUTHORIZE);
 
-    await slot.emitRealtime("sign-in", {
+    await slot.emitRealtime(SIGN_IN_CHANGED, {
       connectionId: "mcpc_other",
       outcome: "signed_in",
       message: null,
@@ -362,7 +1045,7 @@ describe("Settings: signing in", () => {
     slot.getByText("Finish signing in in the tab that opened.");
 
     state.signedIn = true;
-    await slot.emitRealtime("sign-in", {
+    await slot.emitRealtime(SIGN_IN_CHANGED, {
       connectionId: "mcpc_notes",
       outcome: "signed_in",
       message: null,
@@ -375,9 +1058,156 @@ describe("Settings: signing in", () => {
     await slot.findByText("Needs sign-in");
     await slot.findByRole("button", { name: "Sign in to Notes" });
     expect(
-      slot.rpcCalls.find((call) => call.method === "connections.signOut")
-        ?.input,
+      slot.rpcCalls.find(
+        (call) => call.method === gatewayMethod("connectionsSignOut"),
+      )?.input,
     ).toEqual({ connection: "mcpc_notes" });
+  });
+
+  const SERVER_A = "https://auth.notes.example";
+  const SERVER_B = "https://login.example/tenants/notes";
+  const choose = {
+    status: "choose_server",
+    message: "Notes lists 2 authorization servers. Choose where to sign in.",
+    options: [
+      { url: SERVER_A, label: SERVER_A },
+      { url: `${SERVER_B}/`, label: SERVER_B },
+    ],
+    current: null,
+    previous: null,
+    resourceName: "Notes API",
+  };
+  const opened = {
+    status: "open",
+    authorizationUrl: AUTHORIZE,
+    expiresAt: 2_000_000_000_000,
+  };
+  const signInInputs = (slot: ReturnType<typeof signInWorld>["slot"]) =>
+    slot.rpcCalls
+      .filter((call) => call.method === gatewayMethod("connectionsSignIn"))
+      .map((call) => call.input);
+
+  it("asks which authorization server to sign in at, and signs in only where the person clicked", async () => {
+    const { slot } = signInWorld({
+      connectionsSignIn: (input) =>
+        (input as { authorizationServer?: string }).authorizationServer ===
+        undefined
+          ? choose
+          : opened,
+    });
+    fireEvent.click(await slot.findByRole("button", { name: "Open Notes" }));
+    fireEvent.click(
+      await slot.findByRole("button", { name: "Sign in to Notes" }),
+    );
+    await slot.findByText(choose.message);
+    expect(slot.navigateCalls).toEqual([]);
+    expect(
+      slot
+        .getAllByRole("radio")
+        .map((radio) => radio.getAttribute("aria-checked")),
+    ).toEqual(["false", "false"]);
+    const button = slot.getByRole("button", { name: "Sign in to Notes" });
+    expect((button as HTMLButtonElement).disabled).toBe(true);
+    expect(
+      slot.getAllByRole("radio")[1]?.compareDocumentPosition(button) ?? 0,
+    ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    fireEvent.click(slot.getByRole("radio", { name: SERVER_B }));
+    expect((button as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(button);
+    await slot.findByText("Finish signing in in the tab that opened.");
+    expect(signInInputs(slot)).toEqual([
+      { connection: "mcpc_notes", origin: window.location.origin },
+      {
+        connection: "mcpc_notes",
+        origin: window.location.origin,
+        authorizationServer: `${SERVER_B}/`,
+      },
+    ]);
+    expect(slot.navigateCalls).toEqual([{ method: "openUrl", url: AUTHORIZE }]);
+  });
+
+  it("says when the server moved to another authorization server, and signs in there only after the person confirms", async () => {
+    const moved = {
+      ...choose,
+      message: `Notes now signs in at ${SERVER_B} instead of ${SERVER_A}.`,
+      options: [{ url: SERVER_B, label: SERVER_B }],
+      previous: { url: SERVER_A, label: SERVER_A },
+      resourceName: null,
+    };
+    const { slot } = signInWorld({
+      connectionsSignIn: (input) =>
+        (input as { authorizationServer?: string }).authorizationServer ===
+        undefined
+          ? moved
+          : opened,
+    });
+    fireEvent.click(await slot.findByRole("button", { name: "Open Notes" }));
+    fireEvent.click(
+      await slot.findByRole("button", { name: "Sign in to Notes" }),
+    );
+    await slot.findByText(moved.message);
+    expect(slot.navigateCalls).toEqual([]);
+    expect(
+      slot.getByRole("radio", { name: SERVER_B }).getAttribute("aria-checked"),
+    ).toBe("true");
+    fireEvent.click(slot.getByRole("button", { name: "Sign in to Notes" }));
+    await slot.findByText("Finish signing in in the tab that opened.");
+    expect(signInInputs(slot).at(-1)).toEqual({
+      connection: "mcpc_notes",
+      origin: window.location.origin,
+      authorizationServer: SERVER_B,
+    });
+  });
+
+  it("shows where it is signed in, and Change server lets the person pick another one", async () => {
+    const { slot } = signInWorld(
+      {
+        connectionsList: () => ({
+          connections: [
+            {
+              ...notes,
+              signIn: signedIn,
+              authorizationServer: {
+                authorizationServer: `${SERVER_B}/`,
+                label: SERVER_B,
+                listed: 2,
+              },
+            },
+          ],
+          projects: [],
+        }),
+        connectionsTest: () => reached,
+        connectionsSignIn: (input) =>
+          (input as { chooseAgain?: boolean }).chooseAgain === true
+            ? { ...choose, current: `${SERVER_B}/` }
+            : opened,
+      },
+      { signedIn: true, signIn: signedIn },
+    );
+    fireEvent.click(await slot.findByRole("button", { name: "Open Notes" }));
+    await slot.findByText(`Signed in at ${SERVER_B} · renews by itself`);
+    fireEvent.click(slot.getByRole("button", { name: "Change server" }));
+    await slot.findByText(choose.message);
+    expect(
+      slot
+        .getByRole("radio", { name: /tenants\/notes\s*· in use$/u })
+        .getAttribute("aria-checked"),
+    ).toBe("true");
+    fireEvent.click(slot.getByRole("radio", { name: SERVER_A }));
+    fireEvent.click(slot.getByRole("button", { name: "Sign in again" }));
+    await slot.findByText("Finish signing in in the tab that opened.");
+    expect(signInInputs(slot)).toEqual([
+      {
+        connection: "mcpc_notes",
+        origin: window.location.origin,
+        chooseAgain: true,
+      },
+      {
+        connection: "mcpc_notes",
+        origin: window.location.origin,
+        authorizationServer: SERVER_A,
+      },
+    ]);
   });
 
   it("shows why a sign-in did not finish", async () => {
@@ -387,7 +1217,7 @@ describe("Settings: signing in", () => {
       await slot.findByRole("button", { name: "Sign in to Notes" }),
     );
     await slot.findByText("Finish signing in in the tab that opened.");
-    await slot.emitRealtime("sign-in", {
+    await slot.emitRealtime(SIGN_IN_CHANGED, {
       connectionId: "mcpc_notes",
       outcome: "failed",
       message: "The sign-in to Notes was not completed (access_denied).",
@@ -401,7 +1231,7 @@ describe("Settings: signing in", () => {
   it("asks for an OAuth app when the service will not register bb, and keeps its secret out of the page", async () => {
     const asked: unknown[] = [];
     const { slot } = signInWorld({
-      "connections.signIn": (input) => {
+      connectionsSignIn: (input) => {
         asked.push(input);
         return asked.length === 1
           ? {
@@ -442,7 +1272,7 @@ describe("Settings: signing in", () => {
   it("finishes from a pasted address when the tab did not come back", async () => {
     const pasted: unknown[] = [];
     const { slot } = signInWorld({
-      "connections.finishSignIn": (input) => {
+      connectionsFinishSignIn: (input) => {
         pasted.push(input);
         return { connection: notes.id };
       },
@@ -464,6 +1294,145 @@ describe("Settings: signing in", () => {
     );
   });
 
+  it("omits origin and opens the paste form when bb is opened over plain http on another host", async () => {
+    vi.spyOn(window, "location", "get").mockReturnValue({
+      ...window.location,
+      origin: "http://10.0.0.11:38886",
+    });
+    const startedInputs: unknown[] = [];
+    const pasted: unknown[] = [];
+    let failOnce = true;
+    const { slot } = signInWorld({
+      connectionsSignIn: (input) => {
+        startedInputs.push(input);
+        return {
+          status: "open",
+          authorizationUrl: AUTHORIZE,
+          expiresAt: 2_000_000_000_000,
+        };
+      },
+      connectionsFinishSignIn: (input) => {
+        pasted.push(input);
+        if (failOnce) {
+          failOnce = false;
+          throw new Error("This sign-in link is not valid any more.");
+        }
+        return { connection: notes.id };
+      },
+    });
+    fireEvent.click(await slot.findByRole("button", { name: "Open Notes" }));
+    fireEvent.click(
+      await slot.findByRole("button", { name: "Sign in to Notes" }),
+    );
+    await slot.findByText(
+      "Finish signing in in the tab that opened, then paste the address it ends on below.",
+    );
+    expect(startedInputs).toEqual([{ connection: "mcpc_notes" }]);
+
+    const input = slot.getByLabelText("Paste the address the browser ended on");
+    fireEvent.change(input, { target: { value: "not-a-url" } });
+    fireEvent.click(slot.getByRole("button", { name: "Finish" }));
+    expect((await slot.findByRole("alert")).textContent).toContain(
+      "starting with http",
+    );
+    expect(pasted).toEqual([]);
+
+    fireEvent.change(
+      slot.getByLabelText("Paste the address the browser ended on"),
+      { target: { value: "http://127.0.0.1:38886/cb?code=c&state=wrong" } },
+    );
+    fireEvent.click(slot.getByRole("button", { name: "Finish" }));
+    expect((await slot.findByRole("alert")).textContent).toContain(
+      "not valid any more",
+    );
+
+    fireEvent.change(
+      slot.getByLabelText("Paste the address the browser ended on"),
+      { target: { value: "http://127.0.0.1:38886/cb?code=c&state=s" } },
+    );
+    fireEvent.click(slot.getByRole("button", { name: "Finish" }));
+    await waitFor(() =>
+      expect(pasted).toEqual([
+        { callbackUrl: "http://127.0.0.1:38886/cb?code=c&state=wrong" },
+        { callbackUrl: "http://127.0.0.1:38886/cb?code=c&state=s" },
+      ]),
+    );
+  });
+
+  it("returns to idle when a pasted callback triggers a terminal realtime failure before the RPC rejects", async () => {
+    vi.spyOn(window, "location", "get").mockReturnValue({
+      ...window.location,
+      origin: "http://10.0.0.11:38886",
+    });
+    let rejectFinish!: (error: Error) => void;
+    const { slot } = signInWorld({
+      connectionsSignIn: () => ({
+        status: "open",
+        authorizationUrl: AUTHORIZE,
+        expiresAt: 2_000_000_000_000,
+      }),
+      connectionsFinishSignIn: () =>
+        new Promise((_resolve, reject) => {
+          rejectFinish = reject;
+        }),
+    });
+    fireEvent.click(await slot.findByRole("button", { name: "Open Notes" }));
+    fireEvent.click(
+      await slot.findByRole("button", { name: "Sign in to Notes" }),
+    );
+    const input = await slot.findByLabelText(
+      "Paste the address the browser ended on",
+    );
+    fireEvent.change(input, {
+      target: {
+        value: "http://127.0.0.1:38886/cb?error=access_denied&state=s",
+      },
+    });
+    fireEvent.click(slot.getByRole("button", { name: "Finish" }));
+
+    await slot.emitRealtime(SIGN_IN_CHANGED, {
+      connectionId: notes.id,
+      outcome: "failed",
+      message: "Notes refused the sign-in. Start the sign-in again from bb.",
+    });
+    rejectFinish(
+      new Error("Notes refused the sign-in. Start the sign-in again from bb."),
+    );
+
+    await slot.findByRole("button", { name: "Sign in to Notes" });
+    expect(slot.queryByRole("button", { name: "Cancel" })).toBeNull();
+    expect((await slot.findByRole("alert")).textContent).toContain(
+      "Notes refused the sign-in",
+    );
+  });
+
+  it("picks only https and loopback origins as browser callback origins", () => {
+    expect(signInCallbackOrigin("https://bb.example")).toBe(
+      "https://bb.example",
+    );
+    expect(signInCallbackOrigin("http://127.0.0.1:38886")).toBe(
+      "http://127.0.0.1:38886",
+    );
+    expect(signInCallbackOrigin("http://localhost:5173")).toBe(
+      "http://localhost:5173",
+    );
+    expect(signInCallbackOrigin("http://bb.localhost:38886")).toBe(
+      "http://bb.localhost:38886",
+    );
+    expect(signInCallbackOrigin("http://[::1]:38886")).toBe(
+      "http://[::1]:38886",
+    );
+    for (const origin of [
+      "http://10.0.0.11:38886",
+      "http://bb.lan:4000",
+      "capacitor://localhost",
+      "file://",
+      "null",
+    ]) {
+      expect(signInCallbackOrigin(origin)).toBeUndefined();
+    }
+  });
+
   it("offers to sign in again when a tool needs more access", async () => {
     const { slot } = signInWorld(
       {},
@@ -480,11 +1449,11 @@ describe("Settings: signing in", () => {
       section(),
       {},
       {
-        rpc: {
-          "connections.list": () => ({ connections: [linear], projects: [] }),
-          "connections.test": () => reached,
-          "tools.list": () => ({ tools: [], failed: [] }),
-        },
+        rpc: gatewayRpc({
+          connectionsList: () => ({ connections: [linear], projects: [] }),
+          connectionsTest: () => reached,
+          toolsList: () => ({ tools: [], failed: [] }),
+        }),
       },
     );
     fireEvent.click(await slot.findByRole("button", { name: "Open Linear" }));
@@ -512,25 +1481,42 @@ it("imports only checked definitions from the selected machine and shows missing
     section(),
     {},
     {
-      rpc: {
-        "connections.list": () => ({ connections: [], projects: [] }),
-        "imports.machines": () => ({
+      rpc: gatewayRpc({
+        connectionsList: () => ({ connections: [], projects: [] }),
+        importsMachines: () => ({
           machines: [
             { id: "server", name: "Server", status: "connected" },
             { id: "remote", name: "Laptop", status: "connected" },
           ],
           defaultId: "server",
         }),
-        "imports.scan": (input) => {
+        importsScan: (input) => {
+          const server = {
+            source: "codex-config",
+            path: "/fixture",
+            transport: "http",
+            url: null,
+            command: null,
+            args: [],
+            cwd: null,
+            envNames: [],
+            headerNames: [],
+            reason: null,
+            existing: null,
+          };
           const remote =
             typeof input === "object" &&
             input !== null &&
             "hostId" in input &&
             input.hostId === "remote";
           return {
+            hostId: "remote",
+            hostName: "Laptop",
+            projectPath: null,
             found: remote
               ? [
                   {
+                    ...server,
                     name: "Linear",
                     key: "copy",
                     importable: true,
@@ -539,6 +1525,7 @@ it("imports only checked definitions from the selected machine and shows missing
                     needsValues: names,
                   },
                   {
+                    ...server,
                     name: "Other",
                     key: "omit",
                     importable: true,
@@ -547,15 +1534,30 @@ it("imports only checked definitions from the selected machine and shows missing
                     needsValues: [],
                   },
                   {
+                    ...server,
                     name: "Local",
                     key: "local",
                     importable: false,
                     command: "node",
+                    args: [],
                     transport: "stdio",
                     agent: "OpenCode",
+                    reason: "It uses substitutions, which bb does not expand.",
                     needsValues: [],
                   },
                   {
+                    ...server,
+                    name: "Files",
+                    key: "files",
+                    importable: true,
+                    command: "node",
+                    args: ["server.js", "--root", "/srv/my data"],
+                    transport: "stdio",
+                    agent: "Claude Code",
+                    needsValues: ["FILES_TOKEN"],
+                  },
+                  {
+                    ...server,
                     name: "Known",
                     key: "known",
                     importable: false,
@@ -569,20 +1571,20 @@ it("imports only checked definitions from the selected machine and shows missing
             unreadable: [],
           };
         },
-        "imports.apply": (input) => {
+        importsApply: (input) => {
           calls.push(input);
           return {
             added: [{ connection: imported, needsValues: names }],
             skipped: [],
           };
         },
-        "imports.needsValues": () => pending,
-        "connections.setHeaderValues": (input) => {
+        importsNeedsValues: () => pending,
+        connectionsSetHeaderValues: (input) => {
           calls.push(input);
           pending = [];
           return { connection: { ...imported, headerNames: names } };
         },
-      },
+      }),
     },
   );
   fireEvent.click(await slot.findByRole("button", { name: "Add connection" }));
@@ -595,11 +1597,17 @@ it("imports only checked definitions from the selected machine and shows missing
   });
   await slot.findByText("Key to re-enter");
   slot.getByText("Already connected");
-  slot.getByText("Later version");
+  slot.getByText("It uses substitutions, which bb does not expand.");
+  slot.getByText(/node server\.js --root '\/srv\/my data'/u);
+  slot.getByText("Values to enter, asks before it runs");
+  expect(
+    slot.getByRole("checkbox", { name: "Files" }).hasAttribute("disabled"),
+  ).toBe(false);
   expect(
     slot.getByRole("checkbox", { name: "Local" }).hasAttribute("disabled"),
   ).toBe(true);
   fireEvent.click(slot.getByRole("checkbox", { name: "Other" }));
+  fireEvent.click(slot.getByRole("checkbox", { name: "Files" }));
   fireEvent.click(slot.getByRole("button", { name: "Import 1" }));
   fireEvent.click(await slot.findByRole("button", { name: "Open Linear" }));
   expect(calls).toEqual([
@@ -838,6 +1846,48 @@ describe("the card for a key", () => {
     });
   });
 
+  it("takes a client ID in plain text and a private key in a masked box that keeps its lines", async () => {
+    const submit = vi.fn(async (_value: unknown) => undefined);
+    const pem =
+      "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49\n-----END PRIVATE KEY-----";
+    const slot = interactionSlot(
+      "secret",
+      {
+        ...keyCard,
+        title: "Client credentials for Ledger",
+        fields: [
+          {
+            name: "Client ID",
+            description: "The client ID.",
+            placeholder: null,
+            display: "plain",
+          },
+          {
+            name: "Private key",
+            description: "A PKCS#8 PEM.",
+            placeholder: "-----BEGIN PRIVATE KEY-----",
+            display: "area",
+          },
+        ],
+      },
+      { submit },
+    );
+    const clientId = slot.getByLabelText("Client ID");
+    expect(clientId.getAttribute("type")).toBeNull();
+    const key = slot.getByLabelText("Private key");
+    expect(key.tagName).toBe("TEXTAREA");
+    expect(key.getAttribute("data-masked")).toBe("true");
+    fireEvent.change(clientId, { target: { value: "ledger-bot" } });
+    fireEvent.change(key, { target: { value: pem } });
+    fireEvent.click(slot.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+    expect(submit.mock.calls[0]?.[0]).toEqual({
+      proposalId: "mprop_1",
+      digest: DIGEST,
+      values: { "Client ID": "ledger-bot", "Private key": pem },
+    });
+  });
+
   it("cancels without sending anything", () => {
     const submit = vi.fn(async (_value: unknown) => undefined);
     const cancel = vi.fn(async () => undefined);
@@ -942,12 +1992,12 @@ function scopedWorld(
     section(),
     {},
     {
-      rpc: {
-        "connections.list": () => ({ connections, projects }),
-        "connections.test": () => reached,
-        "tools.list": () => ({ tools: [], failed: [] }),
+      rpc: gatewayRpc({
+        connectionsList: () => ({ connections, projects }),
+        connectionsTest: () => reached,
+        toolsList: () => ({ tools: [], failed: [] }),
         ...extra,
-      },
+      }),
     },
   );
 }
@@ -977,11 +2027,11 @@ describe("Settings: who can use a connection", () => {
   it("switches a connection to some projects", async () => {
     const calls: [string, unknown][] = [];
     const slot = scopedWorld({
-      "connections.update": (input) => {
+      connectionsUpdate: (input) => {
         calls.push(["connections.update", input]);
         return { connection: { ...linear, enabled: false } };
       },
-      "access.setProject": (input) => {
+      accessSetProject: (input) => {
         calls.push(["access.setProject", input]);
         return {
           connection: {
@@ -1030,7 +2080,7 @@ describe("Settings: who can use a connection", () => {
   it("offers this project only for a connection that lives in a project", async () => {
     const updates: unknown[] = [];
     const slot = scopedWorld({
-      "connections.update": (input) => {
+      connectionsUpdate: (input) => {
         updates.push(input);
         return { connection: { ...playwright, homeProjectId: null } };
       },
@@ -1062,14 +2112,14 @@ describe("Settings: who can use a connection", () => {
     const calls: [string, unknown][] = [];
     const slot = scopedWorld(
       {
-        "connections.add": (input) => {
+        connectionsAdd: (input) => {
           calls.push(["connections.add", input]);
           return {
             connection: { ...linear, enabled: false },
             probe: reached,
           };
         },
-        "access.setProject": (input) => {
+        accessSetProject: (input) => {
           calls.push(["access.setProject", input]);
           return {
             connection: {
@@ -1125,11 +2175,11 @@ describe("Settings: who can use a connection", () => {
   it("refreshes the list when a switch changes elsewhere", async () => {
     let current = [linear];
     const slot = scopedWorld({
-      "connections.list": () => ({ connections: current, projects }),
+      connectionsList: () => ({ connections: current, projects }),
     });
     await slot.findByText("All projects");
     current = [{ ...linear, enabled: false }];
-    await slot.emitRealtime("access", { at: 2 });
+    await slot.emitRealtime(ACCESS_CHANGED, { at: 2 });
     await slot.findByText("Off until turned on");
   });
 });
@@ -1157,11 +2207,11 @@ describe("Settings: a connection's tools", () => {
   it("switches one tool off for every agent", async () => {
     const switched: unknown[] = [];
     const slot = scopedWorld({
-      "tools.list": () => ({
+      toolsList: () => ({
         tools: [toolNamed("list_issues"), toolNamed("delete_issue", false)],
         failed: [],
       }),
-      "tools.setEnabled": (input) => {
+      toolsSetEnabled: (input) => {
         switched.push(input);
         return { connection: linear };
       },
@@ -1189,8 +2239,8 @@ describe("Settings: a connection's tools", () => {
 
   it("puts a switch back when the server refuses", async () => {
     const slot = scopedWorld({
-      "tools.list": () => ({ tools: [toolNamed("list_issues")], failed: [] }),
-      "tools.setEnabled": () => {
+      toolsList: () => ({ tools: [toolNamed("list_issues")], failed: [] }),
+      toolsSetEnabled: () => {
         throw new Error("no connection");
       },
     });
@@ -1208,7 +2258,7 @@ describe("Settings: a connection's tools", () => {
   it("shows a long list a few at a time", async () => {
     const names = Array.from({ length: 23 }, (_, index) => `tool_${index}`);
     const slot = scopedWorld({
-      "tools.list": () => ({
+      toolsList: () => ({
         tools: names.map((name) => toolNamed(name)),
         failed: [],
       }),
@@ -1230,6 +2280,7 @@ describe("Settings: a project's connections", () => {
       id: connection.id,
       name: connection.name,
       url: connection.url,
+      command: null,
       homeProjectId: connection.homeProjectId,
       enabled: connection.enabled,
       override: overrides.get(connection.id) ?? null,
@@ -1237,9 +2288,12 @@ describe("Settings: a project's connections", () => {
         (overrides.get(connection.id) ??
           (connection.enabled ? "on" : "off")) === "on",
       signedIn: false,
+      needsSignIn: false,
+      credentialsRefused: false,
+      machineNoToken: false,
     });
     return scopedWorld({
-      "access.project": (input) => {
+      accessProject: (input) => {
         calls.push(["access.project", input]);
         const { projectId } = input as { projectId: string };
         const project = projects.find(
@@ -1256,7 +2310,7 @@ describe("Settings: a project's connections", () => {
             .map(entry),
         };
       },
-      "access.setProject": (input) => {
+      accessSetProject: (input) => {
         calls.push(["access.setProject", input]);
         const { connection, override } = input as {
           connection: string;
@@ -1266,7 +2320,7 @@ describe("Settings: a project's connections", () => {
         else overrides.set(connection, override);
         return { connection: linear };
       },
-      "connections.add": (input) => {
+      connectionsAdd: (input) => {
         calls.push(["connections.add", input]);
         return { connection: playwright, probe: reached };
       },
@@ -1343,9 +2397,10 @@ describe("Settings: a project's connections", () => {
 function threadSection() {
   const found = app.threadContextItems.find(
     (candidate) => candidate.id === "thread-connections",
-  )?.card;
-  if (found?.kind !== "section") throw new Error("no thread context section");
-  return found;
+  );
+  if (found?.card?.kind !== "section")
+    throw new Error("no thread context section");
+  return Object.assign(found, { component: found.card.component });
 }
 
 function threadInfoSection() {
@@ -1367,11 +2422,11 @@ describe("Thread: where the connections show", () => {
         (candidate) => candidate.id === "thread-connections",
       ),
     ).toMatchObject({
-      group: experimental_THREAD_INFO_SECTION_GROUPS.related,
+      group: THREAD_INFO_SECTION_GROUPS.related,
       order: 30,
     });
     expect(threadInfoSection()).toMatchObject({
-      group: experimental_THREAD_INFO_SECTION_GROUPS.related,
+      group: THREAD_INFO_SECTION_GROUPS.related,
       order: 30,
     });
   });
@@ -1387,11 +2442,15 @@ describe.each([
       id: connection.id,
       name: connection.name,
       url: connection.url,
+      command: null,
       homeProjectId: connection.homeProjectId,
       enabled: connection.enabled,
       override: null,
       on,
       signedIn: false,
+      needsSignIn: false,
+      credentialsRefused: false,
+      machineNoToken: false,
     };
   }
 
@@ -1408,23 +2467,58 @@ describe.each([
     const options = {
       context: { threadId: "thr_one", projectId: "proj_bb" },
       experiments,
-      rpc: {
-        "access.thread": (input: unknown) => ({
+      rpc: gatewayRpc({
+        accessThread: (input: unknown) => ({
           threadId: (input as { threadId: string }).threadId,
           projectId: "proj_bb",
           connections: entries(),
         }),
-        "connections.test": (input: unknown) =>
+        connectionsTest: (input: unknown) =>
           (input as { connection: string }).connection === notes.id
             ? needsSignIn
             : reached,
         ...extra,
-      },
+      }),
     };
     return place === "card"
       ? renderSlot(threadSection(), props, options)
       : renderSlot(threadInfoSection(), props, options);
   }
+
+  it("says No token yet, not Can't reach, for a machine sign-in that has no token yet", async () => {
+    const slot = threadWorld(
+      () => [{ ...threadEntry(linear, true), machineNoToken: true }],
+      {
+        connectionsTest: () => ({
+          ok: false,
+          reason: "unreachable",
+          error:
+            "bb couldn't reach the sign-in server https://auth.linear.example to get a token: fetch failed. bb will try again on the next call.",
+        }),
+      },
+    );
+    await slot.findByText("No token yet");
+    expect(slot.queryByText("Can't reach")).toBeNull();
+  });
+
+  it("says so when a server refused bb's client credentials", async () => {
+    const slot = threadWorld(() => [
+      { ...threadEntry(linear, true), credentialsRefused: true },
+    ]);
+    await slot.findByText("Credentials refused");
+    expect(slot.queryByText(/needs a sign-in/u)).toBeNull();
+  });
+
+  it("notes a connection whose sign-in ended without waiting for a test", async () => {
+    const slot = threadWorld(() => [
+      { ...threadEntry(linear, true), needsSignIn: true },
+      threadEntry(figma, false),
+    ]);
+    await slot.findByText("Needs sign-in");
+    await slot.findByText(
+      "Linear needs a sign-in. Sign in from Manage, or when an agent asks.",
+    );
+  });
 
   it("counts the connections on in the thread and switches one for this thread only", async () => {
     const set: unknown[] = [];
@@ -1436,7 +2530,7 @@ describe.each([
         threadEntry(figma, false),
       ],
       {
-        "access.setThread": (input) => {
+        accessSetThread: (input) => {
           set.push(input);
           linearOn = (input as { override: string }).override === "on";
           return { connection: linear };
@@ -1458,7 +2552,9 @@ describe.each([
     ).toBe("false");
     await slot.findByText("Needs sign-in");
     expect(
-      slot.rpcCalls.filter((call) => call.method === "connections.test"),
+      slot.rpcCalls.filter(
+        (call) => call.method === gatewayMethod("connectionsTest"),
+      ),
     ).toHaveLength(2);
 
     fireEvent.click(linearSwitch);
@@ -1489,7 +2585,7 @@ describe.each([
     });
     expect(linearSwitch.getAttribute("aria-checked")).toBe("false");
     on = true;
-    await slot.emitRealtime("access", { at: 1 });
+    await slot.emitRealtime(ACCESS_CHANGED, { at: 1 });
     await waitFor(() =>
       expect(
         slot
@@ -1503,7 +2599,9 @@ describe.each([
     const empty = threadWorld(() => []);
     await waitFor(() =>
       expect(
-        empty.rpcCalls.some((call) => call.method === "access.thread"),
+        empty.rpcCalls.some(
+          (call) => call.method === gatewayMethod("accessThread"),
+        ),
       ).toBe(true),
     );
     expect(empty.queryByRole("region")).toBeNull();
@@ -1513,5 +2611,715 @@ describe.each([
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(off.queryByRole("region")).toBeNull();
     expect(off.rpcCalls).toEqual([]);
+  });
+});
+
+const cardPreview = {
+  name: "app.linear/mcp",
+  title: "Linear",
+  version: "2.0.0",
+  description: "Issues, projects and cycles.",
+  icon: null,
+  website: "https://linear.app/",
+  repository: null,
+  keyHeaders: ["Authorization"],
+  remotes: [],
+  cardUrl: "https://mcp.linear.app/mcp/server-card",
+  publishedBy: "cards.linear.app",
+  source: "address" as const,
+};
+
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function approvalSlot(payload: unknown, preview: (input: unknown) => unknown) {
+  const registration = app.pendingInteractions.find(
+    (candidate) => candidate.id === "approval",
+  );
+  if (registration === undefined) throw new Error("no approval renderer");
+  return renderSlot(
+    registration,
+    {
+      interaction: {
+        id: "pint_card",
+        threadId: "thr_test",
+        title: "card",
+        payload: payload as never,
+        createdAt: 0,
+        expiresAt: null,
+      },
+      submit: async () => undefined,
+      cancel: async () => undefined,
+    },
+    { rpc: gatewayRpc({ connectionsPreview: preview as never }) },
+  );
+}
+
+describe("Server Cards", () => {
+  it("Settings shows the server's own card under the address once the field is left", async () => {
+    const asked: unknown[] = [];
+    const slot = renderSlot(
+      section(),
+      {},
+      {
+        rpc: gatewayRpc({
+          connectionsList: () => ({ connections: [], projects: [] }),
+          connectionsPreview: (input) => {
+            asked.push(input);
+            return { preview: cardPreview, skipped: null };
+          },
+        }),
+      },
+    );
+    fireEvent.click(
+      await slot.findByRole("button", { name: "Add connection" }),
+    );
+    const field = slot.getByLabelText("Server address");
+    fireEvent.change(field, {
+      target: { value: "https://mcp.linear.app/mcp" },
+    });
+    fireEvent.blur(field);
+    const card = await slot.findByRole("region", { name: "Server card" });
+    expect(card.textContent).toContain(
+      "From the server's own card — bb has not checked it.",
+    );
+    expect(card.textContent).toContain("Published by cards.linear.app.");
+    expect(card.textContent).toContain("Asks for a key in Authorization");
+    expect(card.textContent).toContain("Website: linear.app");
+    await pause(700);
+    expect(asked).toEqual([
+      { url: "https://mcp.linear.app/mcp", reach: "person" },
+    ]);
+  });
+
+  it("Settings reads after a pause in typing, never while the address is invalid, and shows nothing without a card", async () => {
+    const asked: unknown[] = [];
+    const slot = renderSlot(
+      section(),
+      {},
+      {
+        rpc: gatewayRpc({
+          connectionsList: () => ({ connections: [], projects: [] }),
+          connectionsPreview: (input) => {
+            asked.push(input);
+            return { preview: null, skipped: null };
+          },
+        }),
+      },
+    );
+    fireEvent.click(
+      await slot.findByRole("button", { name: "Add connection" }),
+    );
+    const field = slot.getByLabelText("Server address");
+    fireEvent.change(field, { target: { value: "mcp.example.com" } });
+    fireEvent.blur(field);
+    await pause(700);
+    expect(asked).toEqual([]);
+    fireEvent.change(field, {
+      target: { value: "https://mcp.example.com/mcp" },
+    });
+    await pause(300);
+    expect(asked).toEqual([]);
+    await waitFor(() =>
+      expect(asked).toEqual([
+        { url: "https://mcp.example.com/mcp", reach: "person" },
+      ]),
+    );
+    expect(slot.queryByRole("region", { name: "Server card" })).toBeNull();
+  });
+
+  it("Settings drops a card that arrives after the address changed", async () => {
+    let answerFirst: (value: unknown) => void = () => undefined;
+    const slot = renderSlot(
+      section(),
+      {},
+      {
+        rpc: gatewayRpc({
+          connectionsList: () => ({ connections: [], projects: [] }),
+          connectionsPreview: (input) =>
+            JSON.stringify(input).includes("slow.example")
+              ? new Promise((resolve) => {
+                  answerFirst = resolve;
+                })
+              : {
+                  preview: { ...cardPreview, title: "Second" },
+                  skipped: null,
+                },
+        }),
+      },
+    );
+    fireEvent.click(
+      await slot.findByRole("button", { name: "Add connection" }),
+    );
+    const field = slot.getByLabelText("Server address");
+    fireEvent.change(field, { target: { value: "https://slow.example/mcp" } });
+    fireEvent.blur(field);
+    fireEvent.change(field, { target: { value: "https://fast.example/mcp" } });
+    fireEvent.blur(field);
+    await slot.findByText("Second");
+    answerFirst({ preview: { ...cardPreview, title: "First" }, skipped: null });
+    await pause(50);
+    expect(slot.queryByText("First")).toBeNull();
+    slot.getByText("Second");
+  });
+
+  it("Settings says when the server calls itself something else than its card", async () => {
+    const slot = renderSlot(
+      section(),
+      {},
+      {
+        rpc: gatewayRpc({
+          connectionsList: () => ({ connections: [], projects: [] }),
+          connectionsPreview: () => ({
+            preview: cardPreview,
+            skipped: null,
+          }),
+          connectionsAdd: () => ({ connection: linear, probe: reached }),
+          toolsList: () => ({ tools: [], failed: [] }),
+        }),
+      },
+    );
+    fireEvent.click(
+      await slot.findByRole("button", { name: "Add connection" }),
+    );
+    const field = slot.getByLabelText("Server address");
+    fireEvent.change(field, {
+      target: { value: "https://mcp.linear.app/mcp" },
+    });
+    fireEvent.blur(field);
+    await slot.findByRole("region", { name: "Server card" });
+    fireEvent.click(slot.getByRole("button", { name: "Add connection" }));
+    await slot.findByText(
+      "The server calls itself linear-mcp; its card said Linear.",
+    );
+  });
+
+  it("an agent's add card reads the server's card only when the person asks", async () => {
+    const asked: unknown[] = [];
+    const slot = approvalSlot(
+      { ...addCard, cardAddress: "https://mcp.stripe.com/mcp" },
+      (input) => {
+        asked.push(input);
+        return { preview: cardPreview, skipped: null };
+      },
+    );
+    slot.getByText(
+      "bb asks mcp.stripe.com for it. Nothing is sent until you press it.",
+    );
+    await pause(700);
+    expect(asked).toEqual([]);
+    fireEvent.click(
+      slot.getByRole("button", { name: "Show the server's card" }),
+    );
+    const card = await slot.findByRole("region", { name: "Server card" });
+    expect(card.textContent).toContain(
+      "From the server's own card — bb has not checked it.",
+    );
+    expect(asked).toEqual([
+      { url: "https://mcp.stripe.com/mcp", reach: "agent" },
+    ]);
+  });
+
+  it("an agent's add card says why it shows no card", async () => {
+    const slot = approvalSlot(
+      { ...addCard, cardAddress: "http://10.0.0.5/mcp" },
+      () => ({ preview: null, skipped: "not_public" }),
+    );
+    fireEvent.click(
+      slot.getByRole("button", { name: "Show the server's card" }),
+    );
+    await slot.findByText(
+      "bb reads the card for an agent's proposal only from a public address, and this one is not public.",
+    );
+    cleanup();
+    const none = approvalSlot(
+      { ...addCard, cardAddress: "https://mcp.stripe.com/mcp" },
+      () => ({ preview: null, skipped: null }),
+    );
+    fireEvent.click(
+      none.getByRole("button", { name: "Show the server's card" }),
+    );
+    await none.findByText("bb could not find a card for this server.");
+    cleanup();
+    const other = interactionSlot("approval", addCard);
+    expect(
+      other.queryByRole("button", { name: "Show the server's card" }),
+    ).toBeNull();
+  });
+});
+
+describe("Settings: the organization sign-in", () => {
+  const IDP_AUTHORIZE = "https://acme.okta.com/authorize?x=1";
+  interface OrgView {
+    configured: boolean;
+    issuer: string | null;
+    label: string | null;
+    clientId: string | null;
+    hasSecret: boolean;
+    signedIn: boolean;
+    renews: boolean;
+    email: string | null;
+    signedInAt: number | null;
+    endedAt: number | null;
+    redirectUri: string;
+    connections: number;
+  }
+  const notSetUp: OrgView = {
+    configured: false,
+    issuer: null,
+    label: null,
+    clientId: null,
+    hasSecret: false,
+    signedIn: false,
+    renews: false,
+    email: null,
+    signedInAt: null,
+    endedAt: null,
+    redirectUri:
+      "https://you.getbb.app/api/v1/plugins/bb--mcp-gateway/http/oauth/callback",
+    connections: 0,
+  };
+  const setUp: OrgView = {
+    ...notSetUp,
+    configured: true,
+    issuer: "https://acme.okta.com",
+    label: "acme.okta.com",
+    clientId: "0oa-bb",
+    hasSecret: true,
+    connections: 1,
+  };
+  const signedInThere: OrgView = {
+    ...setUp,
+    signedIn: true,
+    renews: true,
+    email: "ada@acme.example",
+    signedInAt: 1_900_000_000_000,
+  };
+
+  function orgWorld(
+    connection: Record<string, unknown> = notes,
+    extra: Record<string, (input: unknown) => unknown> = {},
+    initial: OrgView = notSetUp,
+  ) {
+    const state = { status: initial };
+    const slot = renderSlot(
+      section(),
+      {},
+      {
+        rpc: gatewayRpc({
+          connectionsList: () => ({
+            connections: [connection],
+            projects: [],
+          }),
+          connectionsTest: () => needsSignIn,
+          toolsList: () => ({ tools: [], failed: [] }),
+          organizationStatus: () => state.status,
+          organizationSet: () => {
+            state.status = setUp;
+            return state.status;
+          },
+          organizationSignIn: () => ({
+            authorizationUrl: IDP_AUTHORIZE,
+            expiresAt: 2_000_000_000_000,
+          }),
+          organizationSignOut: () => {
+            state.status = setUp;
+            return state.status;
+          },
+          organizationForget: () => {
+            state.status = notSetUp;
+            return state.status;
+          },
+          ...extra,
+        }),
+        openUrl: () => true,
+      },
+    );
+    return { slot, state };
+  }
+
+  it("sets it up with a masked secret, shows the redirect address, signs in and forgets it", async () => {
+    const { slot, state } = orgWorld();
+    await slot.findByText("Organization sign-in");
+    slot.getByText("Not set up");
+    fireEvent.click(slot.getByRole("button", { name: "Set up" }));
+    expect(
+      (slot.getByLabelText("Redirect address") as HTMLInputElement).value,
+    ).toBe(notSetUp.redirectUri);
+    const secret = slot.getByLabelText(
+      "Client secret, if it has one",
+    ) as HTMLInputElement;
+    expect(secret.type).toBe("password");
+    fireEvent.change(slot.getByLabelText("Issuer"), {
+      target: { value: " https://acme.okta.com " },
+    });
+    fireEvent.change(slot.getByLabelText("Client ID"), {
+      target: { value: "0oa-bb" },
+    });
+    fireEvent.change(secret, { target: { value: "idp-secret-value" } });
+    fireEvent.click(slot.getByRole("button", { name: "Save" }));
+    await slot.findByText("Not signed in at acme.okta.com");
+    expect(
+      slot.rpcCalls.find(
+        (call) => call.method === gatewayMethod("organizationSet"),
+      )?.input,
+    ).toEqual({
+      issuer: "https://acme.okta.com",
+      clientId: "0oa-bb",
+      clientSecret: "idp-secret-value",
+      origin: window.location.origin,
+    });
+    expect(slot.container.textContent).not.toContain("idp-secret-value");
+
+    fireEvent.click(
+      slot.getByRole("button", { name: "Sign in with acme.okta.com" }),
+    );
+    await slot.findByText("Finish signing in in the tab that opened.");
+    expect(slot.navigateCalls).toContainEqual({
+      method: "openUrl",
+      url: IDP_AUTHORIZE,
+    });
+    state.status = signedInThere;
+    await slot.emitRealtime(SIGN_IN_CHANGED, {
+      connectionId: "@organization",
+      outcome: "signed_in",
+      message: null,
+    });
+    await slot.findByText(
+      "Signed in as ada@acme.example at acme.okta.com · renews by itself",
+    );
+    slot.getByText(
+      "1 connection signs in through it. Client ID 0oa-bb with a secret.",
+    );
+
+    fireEvent.click(slot.getByRole("button", { name: "Forget" }));
+    await slot.findByText("Not set up");
+  });
+
+  it("says when the organization sign-in ended", async () => {
+    const { slot } = orgWorld(
+      notes,
+      {},
+      {
+        ...setUp,
+        endedAt: 1_900_000_360_000,
+      },
+    );
+    await slot.findByText(
+      /^The sign-in to acme\.okta\.com ended on .+\. Sign in again\.$/u,
+    );
+    slot.getByRole("button", { name: "Sign in with acme.okta.com" });
+  });
+
+  it("shows a connection that signs in through the organization, and switches it to a browser sign-in only on request", async () => {
+    const { slot } = orgWorld(
+      {
+        ...notes,
+        signIn: { ...signedIn, organization: true },
+        organization: { use: true, label: "acme.okta.com" },
+      },
+      {
+        connectionsTest: () => reached,
+        connectionsSignIn: () => ({
+          status: "open",
+          authorizationUrl: AUTHORIZE,
+          expiresAt: 2_000_000_000_000,
+        }),
+      },
+    );
+    fireEvent.click(await slot.findByRole("button", { name: "Open Notes" }));
+    await slot.findByText(
+      "Signed in through your organization (acme.okta.com) · renews by itself",
+    );
+    expect(
+      slot.queryByRole("button", {
+        name: "Sign in through your organization instead",
+      }),
+    ).toBeNull();
+    fireEvent.click(
+      slot.getByRole("button", { name: "Sign in in a browser instead" }),
+    );
+    await slot.findByText("Finish signing in in the tab that opened.");
+    expect(
+      slot.rpcCalls.find(
+        (call) => call.method === gatewayMethod("connectionsSignIn"),
+      )?.input,
+    ).toEqual({
+      connection: "mcpc_notes",
+      origin: window.location.origin,
+      organization: false,
+    });
+  });
+
+  it("offers the organization to a connection signed in in a browser, and asks for the organization sign-in first", async () => {
+    const { slot } = orgWorld(
+      {
+        ...notes,
+        signIn: { ...signedIn, organization: false },
+        organization: { use: false, label: "acme.okta.com" },
+      },
+      {
+        connectionsTest: () => reached,
+        connectionsSignIn: () => ({
+          status: "open",
+          authorizationUrl: IDP_AUTHORIZE,
+          expiresAt: 2_000_000_000_000,
+          organization: true,
+        }),
+      },
+    );
+    fireEvent.click(await slot.findByRole("button", { name: "Open Notes" }));
+    await slot.findByText("Signed in · renews by itself");
+    fireEvent.click(
+      slot.getByRole("button", {
+        name: "Sign in through your organization instead",
+      }),
+    );
+    await slot.findByText(
+      "Finish signing in to your organization (acme.okta.com) in the tab that opened.",
+    );
+    expect(
+      slot.rpcCalls.find(
+        (call) => call.method === gatewayMethod("connectionsSignIn"),
+      )?.input,
+    ).toEqual({
+      connection: "mcpc_notes",
+      origin: window.location.origin,
+      organization: true,
+    });
+    expect(slot.navigateCalls).toContainEqual({
+      method: "openUrl",
+      url: IDP_AUTHORIZE,
+    });
+  });
+
+  it("leaves the origin out over plain http on another host, opens the paste form at once, and keeps waiting after a refused address", async () => {
+    vi.spyOn(window, "location", "get").mockReturnValue({
+      ...window.location,
+      origin: "http://10.0.0.11:38886",
+    });
+    const pasted: unknown[] = [];
+    let failOnce = true;
+    const { slot, state } = orgWorld(
+      notes,
+      {
+        connectionsFinishSignIn: (input) => {
+          pasted.push(input);
+          if (failOnce) {
+            failOnce = false;
+            throw new Error("This sign-in link is not valid any more.");
+          }
+          return { connection: "@organization" };
+        },
+      },
+      setUp,
+    );
+    fireEvent.click(
+      await slot.findByRole("button", { name: "Sign in with acme.okta.com" }),
+    );
+    await slot.findByText(
+      "Finish signing in in the tab that opened, then paste the address it ends on below.",
+    );
+    const asked = slot.rpcCalls
+      .filter((call) =>
+        call.method.startsWith(
+          gatewayMethod("organizationSet").replace(/Set$/u, ""),
+        ),
+      )
+      .map((call) => call.input);
+    expect(asked.length).toBeGreaterThan(1);
+    for (const input of asked) expect(input).toEqual({});
+
+    fireEvent.change(
+      slot.getByLabelText("Paste the address the browser ended on"),
+      { target: { value: "not-a-url" } },
+    );
+    fireEvent.click(slot.getByRole("button", { name: "Finish" }));
+    expect((await slot.findByRole("alert")).textContent).toContain(
+      "starting with http",
+    );
+    expect(pasted).toEqual([]);
+
+    fireEvent.change(
+      slot.getByLabelText("Paste the address the browser ended on"),
+      { target: { value: "http://127.0.0.1:38886/cb?code=c&state=wrong" } },
+    );
+    fireEvent.click(slot.getByRole("button", { name: "Finish" }));
+    expect((await slot.findByRole("alert")).textContent).toContain(
+      "not valid any more",
+    );
+    fireEvent.change(
+      slot.getByLabelText("Paste the address the browser ended on"),
+      { target: { value: "http://127.0.0.1:38886/cb?code=c&state=s" } },
+    );
+    fireEvent.click(slot.getByRole("button", { name: "Finish" }));
+    await waitFor(() =>
+      expect(pasted).toEqual([
+        { callbackUrl: "http://127.0.0.1:38886/cb?code=c&state=wrong" },
+        { callbackUrl: "http://127.0.0.1:38886/cb?code=c&state=s" },
+      ]),
+    );
+    state.status = signedInThere;
+    await slot.emitRealtime(SIGN_IN_CHANGED, {
+      connectionId: "@organization",
+      outcome: "signed_in",
+      message: null,
+    });
+    await slot.findByText(
+      "Signed in as ada@acme.example at acme.okta.com · renews by itself",
+    );
+  });
+
+  it("goes back to Sign in when the organization's sign-in fails while a pasted address is finishing", async () => {
+    vi.spyOn(window, "location", "get").mockReturnValue({
+      ...window.location,
+      origin: "http://10.0.0.11:38886",
+    });
+    let rejectFinish!: (error: Error) => void;
+    const { slot } = orgWorld(
+      notes,
+      {
+        connectionsFinishSignIn: () =>
+          new Promise((_resolve, reject) => {
+            rejectFinish = reject;
+          }),
+      },
+      setUp,
+    );
+    fireEvent.click(
+      await slot.findByRole("button", { name: "Sign in with acme.okta.com" }),
+    );
+    fireEvent.change(
+      await slot.findByLabelText("Paste the address the browser ended on"),
+      {
+        target: {
+          value: "http://127.0.0.1:38886/cb?error=access_denied&state=s",
+        },
+      },
+    );
+    fireEvent.click(slot.getByRole("button", { name: "Finish" }));
+    await slot.emitRealtime(SIGN_IN_CHANGED, {
+      connectionId: "@organization",
+      outcome: "failed",
+      message: "acme.okta.com refused the sign-in.",
+    });
+    rejectFinish(new Error("acme.okta.com refused the sign-in."));
+    await slot.findByRole("button", { name: "Sign in with acme.okta.com" });
+    expect(
+      slot.queryByLabelText("Paste the address the browser ended on"),
+    ).toBeNull();
+    expect((await slot.findByRole("alert")).textContent).toContain(
+      "refused the sign-in",
+    );
+  });
+
+  it("leaves the origin out of a connection's organization sign-in over plain http on another host, and a failed organization sign-in ends its finishing", async () => {
+    vi.spyOn(window, "location", "get").mockReturnValue({
+      ...window.location,
+      origin: "http://10.0.0.11:38886",
+    });
+    let rejectFinish!: (error: Error) => void;
+    const { slot } = orgWorld(
+      {
+        ...notes,
+        signIn: { ...signedIn, organization: false },
+        organization: { use: false, label: "acme.okta.com" },
+      },
+      {
+        connectionsTest: () => reached,
+        connectionsSignIn: () => ({
+          status: "open",
+          authorizationUrl: IDP_AUTHORIZE,
+          expiresAt: 2_000_000_000_000,
+          organization: true,
+        }),
+        connectionsFinishSignIn: () =>
+          new Promise((_resolve, reject) => {
+            rejectFinish = reject;
+          }),
+      },
+    );
+    fireEvent.click(await slot.findByRole("button", { name: "Open Notes" }));
+    fireEvent.click(
+      await slot.findByRole("button", {
+        name: "Sign in through your organization instead",
+      }),
+    );
+    await slot.findByText(
+      "Finish signing in to your organization (acme.okta.com) in the tab that opened, then paste the address it ends on below.",
+    );
+    expect(
+      slot.rpcCalls.find(
+        (call) => call.method === gatewayMethod("connectionsSignIn"),
+      )?.input,
+    ).toEqual({ connection: "mcpc_notes", organization: true });
+    fireEvent.change(
+      slot.getByLabelText("Paste the address the browser ended on"),
+      {
+        target: {
+          value: "http://127.0.0.1:38886/cb?error=access_denied&state=s",
+        },
+      },
+    );
+    fireEvent.click(slot.getByRole("button", { name: "Finish" }));
+    await slot.emitRealtime(SIGN_IN_CHANGED, {
+      connectionId: "@organization",
+      outcome: "failed",
+      message: "acme.okta.com refused the sign-in.",
+    });
+    rejectFinish(new Error("acme.okta.com refused the sign-in."));
+    await slot.findByRole("button", {
+      name: "Sign in through your organization instead",
+    });
+    expect(
+      slot.queryByLabelText("Paste the address the browser ended on"),
+    ).toBeNull();
+    expect((await slot.findByRole("alert")).textContent).toContain(
+      "refused the sign-in",
+    );
+  });
+
+  it("names the organization next to the servers that take its sign-in", async () => {
+    const { slot } = orgWorld(
+      {
+        ...notes,
+        needsSignIn: true,
+        organization: { use: true, label: "acme.okta.com" },
+      },
+      {
+        connectionsSignIn: () => ({
+          status: "choose_server",
+          message:
+            "Notes lists 2 authorization servers. Choose where to sign in.",
+          options: [
+            {
+              url: "https://auth.notes.example",
+              label: "https://auth.notes.example",
+            },
+            {
+              url: "https://acme.okta.com/notes",
+              label: "https://acme.okta.com/notes",
+              organization: true,
+            },
+          ],
+          current: null,
+          previous: null,
+          resourceName: null,
+        }),
+      },
+    );
+    fireEvent.click(await slot.findByRole("button", { name: "Open Notes" }));
+    await slot.findByText("Signs in through your organization (acme.okta.com)");
+    const through = slot.getByRole("button", {
+      name: "Sign in through acme.okta.com",
+    });
+    expect(through.className).toContain("whitespace-normal");
+    expect(through.className).toContain("max-w-full");
+    fireEvent.click(through);
+    await slot.findByText("· via acme.okta.com", { exact: false });
+    expect(
+      slot
+        .getByLabelText(/https:\/\/acme\.okta\.com\/notes/u)
+        .getAttribute("aria-checked"),
+    ).toBe("false");
   });
 });

@@ -1,55 +1,71 @@
+import { definePlugin, HttpError, Refusal } from "@get-bb/plugin/server";
+import type { ServerContext } from "@get-bb/plugin/server";
 import {
-  defineRpcContract,
-  experimental_PluginRpcRefusal,
-} from "@get-bb/plugin-sdk";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+  Agents,
+  Cli,
+  Files,
+  Hosts,
+  Http,
+  Interactions,
+  Mentions,
+  Projects,
+  Server,
+  Storage,
+  System,
+  Threads,
+} from "@get-bb/plugin";
 import type { Context } from "hono";
 import { z } from "zod";
 import { ACCESS_MIGRATIONS, createAccessStore } from "./access.js";
 import { registerAgentTools } from "./agent-tools.js";
+import { AppNotFoundError, createAppsService } from "./apps/service.js";
+import { APP_MIGRATIONS, createAppSnapshotStore } from "./apps/store.js";
+import { APP_EXTENSIONS } from "./engine/apps.js";
 import { createAskUser } from "./ask-user.js";
 import { createCli } from "./cli.js";
+import { McpGateway } from "./contract.js";
 import {
   ConnectionError,
   MIGRATIONS,
   createConnectionStore,
 } from "./connections.js";
-import { createGateway } from "./engine/gateway.js";
+import { AppRefusedError, createGateway } from "./engine/gateway.js";
+import { createToolSnapshots } from "./projected.js";
+import { registerToolSource } from "./tool-source.js";
 import type { ImportService } from "./import/contract.js";
 import { createManage } from "./manage.js";
-import type { Gateway, View } from "./engine/gateway.js";
-import {
-  importRpcMethods,
-  IMPORT_MIGRATIONS,
-  setUpImport,
-} from "./import/plugin.js";
-import { contributeNativeMcpServer } from "./native.js";
+import type { AskLaunch, Gateway, View } from "./engine/gateway.js";
+import type { UpstreamTarget } from "./engine/upstream.js";
+import type { ResolvedConnection } from "./connections.js";
+import { LaunchRefusedError } from "./stdio/launch.js";
+import { IMPORT_MIGRATIONS, setUpImport } from "./import/plugin.js";
+import { nativeMcpServer } from "./native.js";
 import { setUpSignIn } from "./oauth/plugin.js";
-import { signInRpcHandlers, signInRpcMethods } from "./oauth/rpc.js";
-import { OAUTH_MIGRATIONS } from "./oauth/store.js";
-import { loadSecretBox } from "./secrets.js";
-import { createSignInPrompt } from "./sign-in-card.js";
-import type { SignInPrompt } from "./sign-in-card.js";
+import { signInRpcHandlers } from "./oauth/rpc.js";
 import {
-  accessEntrySchema,
-  addConnectionInputSchema,
-  connectionReferenceSchema,
-  connectionSchema,
-  createConnectionService,
-  probeResultSchema,
-  projectAccessInputSchema,
-  projectSchema,
-  setHeaderValuesInputSchema,
-  setProjectAccessInputSchema,
-  setThreadAccessInputSchema,
-  setToolInputSchema,
-  threadAccessInputSchema,
-  toTarget,
-  toolListSchema,
-  updateConnectionInputSchema,
-} from "./service.js";
+  CHOICE_MIGRATIONS,
+  IDP_MIGRATIONS,
+  MACHINE_MIGRATIONS,
+  OAUTH_MIGRATIONS,
+} from "./oauth/store.js";
+import { loadSecretBox } from "./secrets.js";
+import { createServerCards } from "./server-card.js";
+import { StdioHost } from "./stdio/contract.js";
+import { STDIO_MIGRATIONS, createLaunchService } from "./stdio/launch.js";
+import {
+  LEGACY_SESSION_MIGRATIONS,
+  createLegacySessionStore,
+} from "./engine/legacy-sessions.js";
+import type { MachineInfo } from "./stdio/launch.js";
+import { createSignInPrompt } from "./sign-in-card.js";
+import { createSignInWatch } from "./oauth/watch.js";
+import { createSkillLoader } from "./skill-loader.js";
+import { registerSkillMentions } from "./skill-tools.js";
+import type { SignInPrompt } from "./sign-in-card.js";
+import { createConnectionService, toTarget } from "./service.js";
 import type { ConnectionService, ProjectSummary } from "./service.js";
 import {
+  CLI_TOKEN_MIGRATIONS,
   TOKEN_HEADER,
   TOKEN_MIGRATIONS,
   createSessionTokens,
@@ -62,11 +78,14 @@ const ROUTE_PATH = "/mcp";
 const CONNECTION_QUERY = "connection";
 const QUESTION_TIMEOUT_MS = 10 * 60_000;
 const SIGN_IN_TIMEOUT_MS = 15 * 60_000;
-export const ACCESS_CHANNEL = "access";
+const APP_CALL_TIMEOUT_MS = 5 * 60_000;
 
 const threadProjectSchema = z.looseObject({
   id: z.string(),
   projectId: z.string(),
+});
+const threadStateSchema = threadProjectSchema.extend({
+  archivedAt: z.number().nullable().optional(),
 });
 const threadPlaceSchema = z.looseObject({
   host: z.looseObject({ id: z.string() }).nullable().optional(),
@@ -75,83 +94,41 @@ const threadPlaceSchema = z.looseObject({
     .nullable()
     .optional(),
 });
+const machineSchema = z.looseObject({
+  id: z.string(),
+  name: z.string(),
+  status: z.string(),
+  maxPermissionMode: z.string().optional(),
+});
 const projectListSchema = z.array(
   z.looseObject({ id: z.string(), name: z.string() }),
 );
-
-export const rpcContract = defineRpcContract({
-  "connections.list": {
-    input: z.null(),
-    output: z.strictObject({
-      connections: z.array(connectionSchema),
-      projects: z.array(projectSchema),
-    }),
-  },
-  "connections.add": {
-    input: addConnectionInputSchema,
-    output: z.strictObject({
-      connection: connectionSchema,
-      probe: probeResultSchema,
-    }),
-  },
-  "connections.update": {
-    input: updateConnectionInputSchema,
-    output: z.strictObject({ connection: connectionSchema }),
-  },
-  "connections.setHeaderValues": {
-    input: setHeaderValuesInputSchema,
-    output: z.strictObject({ connection: connectionSchema }),
-  },
-  "connections.remove": {
-    input: connectionReferenceSchema,
-    output: z.strictObject({ removed: z.string() }),
-  },
-  "connections.test": {
-    input: connectionReferenceSchema,
-    output: probeResultSchema,
-  },
-  "tools.list": {
-    input: z.strictObject({ connection: z.string().optional() }),
-    output: toolListSchema,
-  },
-  "tools.setEnabled": {
-    input: setToolInputSchema,
-    output: z.strictObject({ connection: connectionSchema }),
-  },
-  "access.project": {
-    input: projectAccessInputSchema,
-    output: z.strictObject({
-      project: projectSchema,
-      connections: z.array(accessEntrySchema),
-    }),
-  },
-  "access.setProject": {
-    input: setProjectAccessInputSchema,
-    output: z.strictObject({ connection: connectionSchema }),
-  },
-  "access.thread": {
-    input: threadAccessInputSchema,
-    output: z.strictObject({
-      threadId: z.string(),
-      projectId: z.string(),
-      connections: z.array(accessEntrySchema),
-    }),
-  },
-  "access.setThread": {
-    input: setThreadAccessInputSchema,
-    output: z.strictObject({ connection: connectionSchema }),
-  },
-  ...importRpcMethods,
-  ...signInRpcMethods,
-});
 
 async function refusing<T>(run: () => T | Promise<T>): Promise<T> {
   try {
     return await run();
   } catch (error) {
     if (error instanceof ConnectionError) {
-      throw new experimental_PluginRpcRefusal({
+      throw new Refusal({
         code: error.code,
+        message: error.message,
+      });
+    }
+    if (error instanceof AppNotFoundError) {
+      throw new Refusal({
+        code: "not_found",
+        message: error.message,
+      });
+    }
+    if (error instanceof AppRefusedError) {
+      throw new Refusal({
+        code: "forbidden",
+        message: error.message,
+      });
+    }
+    if (error instanceof LaunchRefusedError) {
+      throw new Refusal({
+        code: "forbidden",
         message: error.message,
       });
     }
@@ -164,36 +141,69 @@ export interface GatewayPluginOptions {
   signInPrompt?(context: { service: ConnectionService }): SignInPrompt | null;
 }
 
-export default function plugin(bb: BbPluginApi): void {
-  setUpGateway(bb, {});
+const inject = [
+  Agents,
+  Cli,
+  Files,
+  Hosts,
+  Http,
+  Interactions,
+  Mentions,
+  Projects,
+  Server,
+  StdioHost,
+  Storage,
+  System,
+  Threads,
+] as const;
+const provides = [McpGateway] as const;
+export function gatewayEntry(options: GatewayPluginOptions) {
+  return definePlugin({
+    experiment: EXPERIMENT_KEY,
+    inject,
+    provides,
+    apply(ctx) {
+      setUpGateway(ctx, options);
+    },
+  });
 }
+export default gatewayEntry({});
 
-export function setUpGateway(
-  bb: BbPluginApi,
+function setUpGateway(
+  ctx: ServerContext<typeof inject, typeof provides>,
   options: GatewayPluginOptions,
 ): void {
-  if (!bb.experimental_experiment(EXPERIMENT_KEY)) return;
-
-  const box = loadSecretBox(bb.storage.experimental_directory());
-  const db = bb.storage.database();
-  bb.storage.migrate(db, [
+  const box = loadSecretBox(ctx.storage.directory());
+  const db = ctx.storage.sqlite();
+  ctx.storage.migrate(db, [
     ...MIGRATIONS,
     ...OAUTH_MIGRATIONS,
     ...ACCESS_MIGRATIONS,
     ...TOKEN_MIGRATIONS,
     ...IMPORT_MIGRATIONS,
+    ...STDIO_MIGRATIONS,
+    ...CLI_TOKEN_MIGRATIONS,
+    ...LEGACY_SESSION_MIGRATIONS,
+    ...MACHINE_MIGRATIONS,
+    ...CHOICE_MIGRATIONS,
+    ...IDP_MIGRATIONS,
+    ...APP_MIGRATIONS,
   ]);
   const store = createConnectionStore(db, box);
   const switches = createAccessStore(db);
   const tokens = createSessionTokens(box, { db });
-  for (const event of ["thread.archived", "thread.deleted"] as const) {
-    bb.events.on(event, ({ thread }) => tokens.revokeThread(thread.id));
+  for (const event of ["threads/archived", "threads/deleted"] as const) {
+    ctx.on(event, ({ thread }) => {
+      tokens.revokeThread(thread.id);
+      void gateway.threadEnded(thread.id);
+    });
   }
   const log = (event: string, detail?: Record<string, unknown>): void =>
-    bb.log.info(
+    ctx.log.info(
       detail === undefined ? event : `${event} ${JSON.stringify(detail)}`,
     );
-  const access = setUpSignIn(bb, {
+  const access = setUpSignIn(ctx, {
+    publish: (event) => void served.emit("signInChanged", event),
     db,
     box,
     connections: store,
@@ -201,16 +211,117 @@ export function setUpGateway(
     toTarget,
     log,
   });
+  const machine = async (hostId: string): Promise<MachineInfo | null> => {
+    let host: z.infer<typeof machineSchema>;
+    try {
+      host = machineSchema.parse(await ctx.hosts.get(hostId));
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 404) return null;
+      throw error;
+    }
+    return {
+      id: host.id,
+      name: host.name,
+      online: host.status === "connected",
+      permission: host.maxPermissionMode ?? "full",
+    };
+  };
+  const launch = createLaunchService({
+    db,
+    host: ctx.bbMcpGatewayStdio,
+    machine,
+    log,
+  });
+  ctx.effect(() => () => launch.close());
+  const targetOf = (connection: ResolvedConnection): UpstreamTarget =>
+    connection.command === null
+      ? access.target(connection)
+      : launch.target({ ...connection, command: connection.command });
+  let askLaunch: AskLaunch = async () => false;
   const signInPrompt = createSignInPrompt({
-    ui: bb.ui,
+    interactions: ctx.interactions,
     connection: (id) => store.find(id),
     isSignedIn: (id) => {
       const summary = access.oauth.summaries().get(id);
-      return summary !== undefined && !summary.needsMoreAccess;
+      return (
+        summary !== undefined &&
+        !summary.needsMoreAccess &&
+        !access.oauth.needsSignIn().has(id)
+      );
     },
+    organization: () => {
+      const status = access.organization.status();
+      if (!status.configured || status.label === null) return null;
+      return {
+        label: status.label,
+        ready: status.signedIn,
+        covers: store
+          .list()
+          .filter(
+            (connection) =>
+              connection.command === null &&
+              access.oauth.organizationUse(connection.id),
+          ).length,
+      };
+    },
+    onSignedIn: (listener) =>
+      access.onChanged((event) => {
+        if (event.outcome === "signed_in") listener(event.connectionId);
+      }),
     timeoutMs: SIGN_IN_TIMEOUT_MS,
   });
+  const watch = createSignInWatch({
+    oauth: access.oauth,
+    connections: () =>
+      store
+        .list()
+        .filter((connection) => connection.command === null)
+        .map(({ id, slug, name, url }) => ({ id, slug, name, url })),
+    reachable: async (threadId, connectionId) => {
+      const thread = threadStateSchema.parse(await ctx.threads.get(threadId));
+      return (
+        (thread.archivedAt ?? null) === null &&
+        switches
+          .visible({ threadId, projectId: thread.projectId })
+          .has(connectionId)
+      );
+    },
+    ended: (connection, threadIds) => {
+      void gateway.forget(connection.id).catch(() => undefined);
+      const organization =
+        access.oauth.organizationUse(connection.id) &&
+        !access.organization.ready()
+          ? access.organization.label()
+          : null;
+      for (const threadId of threadIds) {
+        void signInPrompt
+          .ask(
+            organization === null
+              ? {
+                  threadId,
+                  connectionId: connection.id,
+                  reason: `The sign-in to ${connection.name} ended and bb could not renew it. Sign in again so agents in this thread can keep using it.`,
+                }
+              : {
+                  threadId,
+                  connectionId: connection.id,
+                  need: "organization",
+                  reason: `The sign-in to your organization (${organization}) ended. Sign in again so agents in this thread can keep using ${connection.name} and the other connections that sign in through it.`,
+                },
+          )
+          .catch(() => undefined);
+      }
+    },
+    log,
+  });
+  ctx.effect(() => () => watch.close());
+  const snapshots = createToolSnapshots({
+    list: async (scope) =>
+      (await gateway.listTools(scope, { startNothing: true })).tools,
+    log,
+  });
   const gateway = createGateway({
+    legacySessions: createLegacySessionStore(db),
     connections: (scope) =>
       (scope === null
         ? store.list().flatMap((connection) => {
@@ -218,32 +329,67 @@ export function setUpGateway(
             return resolved === null ? [] : [resolved];
           })
         : store.resolveMany(switches.visible(scope))
-      ).map(access.target),
+      ).map(targetOf),
     disabledTools: (ids) => switches.disabledTools(ids),
     box,
     version: VERSION,
-    askUser: createAskUser(bb.ui, { timeoutMs: QUESTION_TIMEOUT_MS }),
+    askUser: createAskUser(ctx.interactions, {
+      timeoutMs: QUESTION_TIMEOUT_MS,
+    }),
+    askLaunch: (input) => askLaunch(input),
     askSignIn: async ({ threadId, connection, need, tool }) =>
       (await signInPrompt.ask({
         threadId,
         connectionId: connection.id,
         need,
-        reason: `An agent in this thread wants to use ${tool}.`,
+        reason:
+          tool === `${connection.slug}__sign_in`
+            ? `An agent in this thread asked to sign in to ${connection.name}.`
+            : `An agent in this thread wants to use ${tool}.`,
       })) === "signed_in",
     log,
+    clientExtensions: APP_EXTENSIONS,
+    onCatalogChanged: () => snapshots.invalidate(),
+    onUse: (threadId, connectionId) => watch.used(threadId, connectionId),
   });
-  bb.onDispose(() => gateway.close());
+  ctx.effect(() => () => gateway.close());
+  for (const event of ["threads/archived", "threads/deleted"] as const) {
+    ctx.on(event, ({ thread }) => {
+      gateway.stopThread(thread.id);
+      watch.forgetThread(thread.id);
+    });
+  }
   const changed = (): void => {
-    gateway.toolsChanged();
-    bb.realtime.publish(ACCESS_CHANNEL, { at: Date.now() });
+    gateway.catalogChanged();
+    void served.emit("accessChanged", { at: Date.now() });
   };
+  const apps = createAppsService({
+    gateway,
+    store: createAppSnapshotStore(db),
+    send: async (threadId, text) => {
+      await ctx.threads.send(threadId, [{ type: "text", text, mentions: [] }], {
+        mode: "auto",
+      });
+    },
+    log,
+  });
+  ctx.on("threads/deleted", ({ thread }) => apps.forgetThread(thread.id));
+  const skills = createSkillLoader({ gateway, log });
+  const serverCards = createServerCards({
+    log: (event, detail) => ctx.log.debug(`${event} ${JSON.stringify(detail)}`),
+  });
+  for (const event of ["threads/archived", "threads/deleted"] as const) {
+    ctx.on(event, ({ thread }) => skills.forgetThread(thread.id));
+  }
   const service = createConnectionService(store, gateway, {
     ...access,
+    target: targetOf,
+    launch,
     switches,
     changed,
   });
   const { imports, machines, needsValues } = setUpImport(
-    bb,
+    ctx,
     db,
     store,
     service,
@@ -251,14 +397,14 @@ export function setUpGateway(
   );
   const projects = async (): Promise<ProjectSummary[]> =>
     projectListSchema
-      .parse(await bb.sdk.projects.list())
+      .parse(await ctx.projects.list())
       .map((project) => ({ id: project.id, name: project.name }));
   const projectOfThread = async (threadId: string): Promise<string> =>
-    threadProjectSchema.parse(await bb.sdk.threads.get({ threadId })).projectId;
+    threadProjectSchema.parse(await ctx.threads.get(threadId)).projectId;
 
   const serve = (context: Context): Response | Promise<Response> => {
     const principal = tokens.verify(context.req.header(TOKEN_HEADER));
-    const caller = bb.http.experimental_caller(context);
+    const caller = ctx.http.caller(context);
     const allowed =
       principal !== null &&
       (caller.kind === "machine"
@@ -287,46 +433,75 @@ export function setUpGateway(
       slug === undefined ? { kind: "aggregate" } : { kind: "connection", slug };
     return gateway.handle(context.req.raw, view, principal);
   };
-  bb.http.route("POST", ROUTE_PATH, serve, { auth: "local" });
-  bb.http.route("GET", ROUTE_PATH, serve, { auth: "local" });
-  bb.http.route("DELETE", ROUTE_PATH, serve, { auth: "local" });
-  contributeNativeMcpServer(bb, {
-    route: ROUTE_PATH,
-    tokens,
-    hasConnectionFor: (scope) => switches.visible(scope).size > 0,
-  });
+  ctx.http.route("POST", ROUTE_PATH, serve, { auth: "local" });
+  ctx.http.route("GET", ROUTE_PATH, serve, { auth: "local" });
+  ctx.http.route("DELETE", ROUTE_PATH, serve, { auth: "local" });
+  ctx.on(
+    "agents/mcpServers",
+    nativeMcpServer({
+      route: ROUTE_PATH,
+      tokens,
+      hasConnectionFor: (scope) => switches.visible(scope).size > 0,
+    }),
+  );
 
-  bb.rpc.register(rpcContract, {
-    "connections.list": async () => ({
+  const served = ctx.provide(McpGateway, {
+    connectionsList: async () => ({
       connections: service.list(),
       projects: await projects(),
     }),
-    "connections.add": (input) => refusing(() => service.add(input)),
-    "connections.update": ({ connection, update }) =>
+    connectionsAdd: (input) => refusing(() => service.add(input)),
+    connectionsPreview: ({ url, reach }) => serverCards.preview(url, { reach }),
+    connectionsUpdate: ({ connection, update }) =>
       refusing(async () => ({
         connection: await service.update(connection, update),
       })),
-    "connections.setHeaderValues": ({ connection, values }) =>
+    connectionsSetHeaderValues: ({ connection, values }) =>
       refusing(async () => ({
         connection: await service.setHeaderValues(connection, values),
       })),
-    "connections.remove": ({ connection }) =>
+    connectionsReviewCommand: (input) =>
+      refusing(() => service.reviewCommand(input)),
+    connectionsAddCommand: ({ connection, approveDigest }) =>
+      refusing(() =>
+        service.addCommand(
+          connection,
+          approveDigest === null
+            ? null
+            : { digest: approveDigest, approvedBy: "user:settings" },
+        ),
+      ),
+    connectionsApproveLaunch: ({ connection, digest }) =>
+      refusing(() =>
+        service.approveLaunch(connection, digest, "user:settings"),
+      ),
+    connectionsRevokeLaunch: ({ connection }) =>
+      refusing(async () => ({
+        connection: await service.revokeLaunch(connection),
+      })),
+    connectionsSetEnvValues: ({ connection, values }) =>
+      refusing(async () => ({
+        connection: await service.setEnvValues(connection, values),
+      })),
+    connectionsLogs: ({ connection }) =>
+      refusing(() => ({ lines: service.logs(connection) })),
+    connectionsRemove: ({ connection }) =>
       refusing(async () => ({
         removed: (await service.remove(connection)).id,
       })),
-    "connections.test": ({ connection }) =>
+    connectionsTest: ({ connection }) =>
       refusing(() => service.test(connection)),
-    "tools.list": ({ connection }) => refusing(() => service.tools(connection)),
-    "tools.setEnabled": ({ connection, tool, enabled }) =>
+    toolsList: ({ connection }) => refusing(() => service.tools(connection)),
+    toolsSetEnabled: ({ connection, tool, enabled }) =>
       refusing(() => ({
         connection: service.setTool(connection, tool, enabled),
       })),
-    "access.project": async ({ projectId }) => {
+    accessProject: async ({ projectId }) => {
       const project = (await projects()).find(
         (candidate) => candidate.id === projectId,
       );
       if (project === undefined) {
-        throw new experimental_PluginRpcRefusal({
+        throw new Refusal({
           code: "not_found",
           message: `no project "${projectId}"`,
         });
@@ -336,7 +511,7 @@ export function setUpGateway(
         connections: service.access({ threadId: null, projectId }),
       };
     },
-    "access.setProject": ({ projectId, connection, override }) =>
+    accessSetProject: ({ projectId, connection, override }) =>
       refusing(() => ({
         connection: service.setAccess(
           connection,
@@ -344,7 +519,7 @@ export function setUpGateway(
           override,
         ),
       })),
-    "access.thread": async ({ threadId }) => {
+    accessThread: async ({ threadId }) => {
       const projectId = await projectOfThread(threadId);
       return {
         threadId,
@@ -352,7 +527,7 @@ export function setUpGateway(
         connections: service.access({ threadId, projectId }),
       };
     },
-    "access.setThread": ({ threadId, connection, override }) =>
+    accessSetThread: ({ threadId, connection, override }) =>
       refusing(() => ({
         connection: service.setAccess(
           connection,
@@ -360,18 +535,68 @@ export function setUpGateway(
           override,
         ),
       })),
-    "imports.machines": machines,
-    "imports.scan": (input) => refusing(() => imports.scan(input)),
-    "imports.apply": (input) =>
+    skillsList: ({ connection }) =>
+      refusing(() => {
+        const found = service.get(connection);
+        return skills.ofConnection({
+          id: found.id,
+          slug: found.slug,
+          name: found.name,
+        });
+      }),
+    importsMachines: machines,
+    importsScan: (input) => refusing(() => imports.scan(input)),
+    importsApply: (input) =>
       refusing(() => imports.apply(input, { createdBy: "user" })),
-    "imports.needsValues": ({ connection }) =>
+    importsNeedsValues: ({ connection }) =>
       refusing(() => needsValues(connection)),
+    appsGet: ({ threadId, callId }) => {
+      const found = apps.find(threadId, callId);
+      return {
+        app:
+          found === null
+            ? null
+            : {
+                appId: found.id,
+                connection: {
+                  slug: found.connection.slug,
+                  name: found.connection.name,
+                },
+                tool: found.tool,
+                html: found.html,
+                digest: found.digest,
+                ui: found.ui,
+                input: found.input,
+                result: found.result,
+              },
+      };
+    },
+    appsCallTool: (input) =>
+      refusing(async () => {
+        const result = await apps.callTool({
+          ...input,
+          signal: AbortSignal.timeout(APP_CALL_TIMEOUT_MS),
+        });
+        return { result };
+      }),
+    appsReadResource: (input) =>
+      refusing(async () => ({
+        result: await apps.readResource({
+          ...input,
+          signal: AbortSignal.timeout(APP_CALL_TIMEOUT_MS),
+        }),
+      })),
+    appsSendMessage: (input) =>
+      refusing(async () => {
+        await apps.sendMessage(input);
+        return { sent: true as const };
+      }),
     ...signInRpcHandlers(access.signIn),
   });
 
   const manage = createManage({
     service,
-    ui: bb.ui,
+    interactions: ctx.interactions,
     overridesOf: (id) => switches.overrides(id),
     disabledTools: (id) => switches.disabledTools([id]).get(id) ?? new Set(),
     projectName: async (projectId) =>
@@ -379,7 +604,7 @@ export function setUpGateway(
       null,
     threadPlace: async (threadId) => {
       const thread = threadPlaceSchema.parse(
-        await bb.sdk.threads.get({ threadId, include: "host,environment" }),
+        await ctx.threads.get(threadId, { include: "host,environment" }),
       );
       return {
         hostId: thread.host?.id ?? thread.environment?.hostId ?? null,
@@ -389,11 +614,29 @@ export function setUpGateway(
     imports: options.imports?.({ service }) ?? imports,
     importMachines: machines,
     signInPrompt: options.signInPrompt?.({ service }) ?? signInPrompt,
+    clientCredentials: (input) => access.signIn.setClientCredentials(input),
+    machineName: async (hostId) => (await machine(hostId))?.name ?? null,
   });
 
-  registerAgentTools(bb, { service, gateway, manage });
+  askLaunch = ({ threadId, connection, signal }) =>
+    manage.askLaunch({ threadId, connectionId: connection.id, signal });
 
-  bb.cli.register(
+  const namespacedTools = registerToolSource(ctx.agents, {
+    service,
+    gateway,
+    snapshots,
+  });
+  registerAgentTools(ctx, {
+    service,
+    gateway,
+    manage,
+    skills,
+    namespacedTools,
+    apps,
+  });
+  registerSkillMentions(ctx.mentions, skills);
+
+  ctx.cli.register(
     createCli({
       needsValues,
       imports,
@@ -403,8 +646,9 @@ export function setUpGateway(
       tokens,
       signIn: access.signIn,
       manage,
+      skills,
       endpoint: () =>
-        `${bb.server.loopbackBaseUrl}/api/v1/plugins/${bb.pluginId}/http${ROUTE_PATH}`,
+        `${ctx.server.loopbackBaseUrl}/api/v1/plugins/${ctx.pluginId}/http${ROUTE_PATH}`,
       projectOfThread,
     }),
   );

@@ -1,6 +1,6 @@
 import path from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { ExperimentalVcsProcessPriority } from "@get-bb/plugin-sdk/host";
+import type { VcsProcessPriority } from "@get-bb/plugin/host";
 import {
   type GitCommandResult,
   type GitTimeoutOptions,
@@ -11,17 +11,24 @@ import {
   WorkspaceError,
 } from "bb-environment-provider-host/workspace-git";
 
-const priorityStore = new AsyncLocalStorage<ExperimentalVcsProcessPriority>();
+const priorityStore = new AsyncLocalStorage<VcsProcessPriority>();
 
 export function withGitPriority<T>(
-  priority: ExperimentalVcsProcessPriority,
+  priority: VcsProcessPriority,
   operation: () => Promise<T>,
 ): Promise<T> {
   return priorityStore.run(priority, operation);
 }
 
-export function gitPriority(): ExperimentalVcsProcessPriority | undefined {
+export function gitPriority(): VcsProcessPriority | undefined {
   return priorityStore.getStore();
+}
+
+export function withLiteralRepoPaths(
+  args: readonly string[],
+  repoPaths: readonly string[],
+): string[] {
+  return [...args, "--", ...repoPaths.map((name) => `:(top,literal)${name}`)];
 }
 
 export type GitNullRecordFormat =

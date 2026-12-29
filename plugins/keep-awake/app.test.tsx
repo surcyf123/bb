@@ -1,9 +1,30 @@
 // @vitest-environment jsdom
+import { createFakePluginHost, startPlugin } from "@get-bb/plugin/testing";
+import entry from "./server.js";
 import { act, cleanup, fireEvent, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 
-const app = await loadPluginApp(() => import("./app"));
+async function renderSettings(
+  rpc: Record<string, (input: unknown) => unknown>,
+) {
+  const calls: { method: string; input: unknown }[] = [];
+  const app = await loadPluginApp(() => import("./app"), {
+    pluginId: "keep-awake",
+    remote: {
+      signal: new AbortController().signal,
+      async call(pluginId, method, input) {
+        expect(pluginId).toBe("keep-awake");
+        calls.push({ method, input });
+        return rpc[method](input);
+      },
+    },
+  });
+  return { ...renderSlot(app.settingsSections[0]!, {}), rpcCalls: calls };
+}
+
+const READ = "svc.keep-awake.configuration";
+const UPDATE = "svc.keep-awake.update";
 
 afterEach(cleanup);
 
@@ -50,18 +71,58 @@ function deferred<T>() {
 }
 
 describe("Keep Awake settings", () => {
-  it("autosaves the enabled state, scope, and individual hosts in one configuration", async () => {
-    const slot = renderSlot(
-      app.settingsSections[0]!,
-      {},
-      {
-        rpc: {
-          getConfiguration: () =>
-            response({ enabled: false, selection: { mode: "all" } }),
-          setConfiguration: (configuration) => response(configuration),
+  it("tracks CLI changes through the declared stream until the settings panel closes", async () => {
+    const host = createFakePluginHost({
+      pluginId: "keep-awake",
+      sdk: { hosts: { list: async () => [] } },
+    });
+    await startPlugin(entry, { bb: host.bb });
+    const controller = new AbortController();
+    let reads = 0;
+    const app = await loadPluginApp(() => import("./app"), {
+      pluginId: "keep-awake",
+      remote: {
+        signal: controller.signal,
+        call: (_id, method, input) => {
+          reads++;
+          return host.harness.callRpc(method, input);
         },
+        onInvalidate: (_id, listener) =>
+          host.harness.experimental_onRpcInvalidation(() => {
+            queueMicrotask(() =>
+              listener(
+                host.harness.experimental_rpcInvalidations.at(-1) ?? null,
+              ),
+            );
+          }),
       },
-    );
+    });
+    const slot = renderSlot(app.settingsSections[0]!, {});
+    try {
+      const toggle = await slot.findByRole("switch", { name: "Keep Awake" });
+      expect(toggle.getAttribute("aria-checked")).toBe("false");
+      await act(async () => {
+        await host.harness.runCli(["enable"]);
+      });
+      expect(host.harness.experimental_rpcInvalidations).toEqual([
+        ["stream:" + READ],
+      ]);
+      await waitFor(() =>
+        expect(toggle.getAttribute("aria-checked")).toBe("true"),
+      );
+      slot.unmount();
+      await host.harness.runCli(["disable"]);
+      expect(reads).toBe(2);
+    } finally {
+      controller.abort();
+      await host.harness.dispose();
+    }
+  });
+  it("autosaves the enabled state, scope, and individual hosts in one configuration", async () => {
+    const slot = await renderSettings({
+      [READ]: () => response({ enabled: false, selection: { mode: "all" } }),
+      [UPDATE]: (configuration) => response(configuration),
+    });
 
     const enabled = await slot.findByRole("switch", { name: "Keep Awake" });
     expect(enabled.getAttribute("aria-checked")).toBe("false");
@@ -74,7 +135,7 @@ describe("Keep Awake settings", () => {
     fireEvent.click(enabled);
     await waitFor(() =>
       expect(slot.rpcCalls).toContainEqual({
-        method: "setConfiguration",
+        method: UPDATE,
         input: { enabled: true, selection: { mode: "all" } },
       }),
     );
@@ -84,7 +145,7 @@ describe("Keep Awake settings", () => {
     fireEvent.click(slot.getByRole("radio", { name: "Specific hosts" }));
     await waitFor(() =>
       expect(slot.rpcCalls).toContainEqual({
-        method: "setConfiguration",
+        method: UPDATE,
         input: {
           enabled: true,
           selection: {
@@ -99,7 +160,7 @@ describe("Keep Awake settings", () => {
     fireEvent.click(slot.getByRole("checkbox", { name: "Laptop" }));
     await waitFor(() =>
       expect(slot.rpcCalls).toContainEqual({
-        method: "setConfiguration",
+        method: UPDATE,
         input: {
           enabled: true,
           selection: { mode: "selected", hostIds: ["host-2"] },
@@ -110,19 +171,12 @@ describe("Keep Awake settings", () => {
   });
 
   it("reverts an optimistic change when autosave fails", async () => {
-    const slot = renderSlot(
-      app.settingsSections[0]!,
-      {},
-      {
-        rpc: {
-          getConfiguration: () =>
-            response({ enabled: false, selection: { mode: "all" } }),
-          setConfiguration: () => {
-            throw new Error("Could not save configuration");
-          },
-        },
+    const slot = await renderSettings({
+      [READ]: () => response({ enabled: false, selection: { mode: "all" } }),
+      [UPDATE]: () => {
+        throw new Error("Could not save configuration");
       },
-    );
+    });
 
     const enabled = await slot.findByRole("switch", { name: "Keep Awake" });
     fireEvent.click(enabled);
@@ -137,20 +191,13 @@ describe("Keep Awake settings", () => {
     const first = deferred<ReturnType<typeof response>>();
     const second = deferred<ReturnType<typeof response>>();
     let saveCount = 0;
-    const slot = renderSlot(
-      app.settingsSections[0]!,
-      {},
-      {
-        rpc: {
-          getConfiguration: () =>
-            response({ enabled: false, selection: { mode: "all" } }),
-          setConfiguration: () => {
-            saveCount += 1;
-            return saveCount === 1 ? first.promise : second.promise;
-          },
-        },
+    const slot = await renderSettings({
+      [READ]: () => response({ enabled: false, selection: { mode: "all" } }),
+      [UPDATE]: () => {
+        saveCount += 1;
+        return saveCount === 1 ? first.promise : second.promise;
       },
-    );
+    });
 
     fireEvent.click(await slot.findByRole("switch", { name: "Keep Awake" }));
     fireEvent.click(slot.getByRole("radio", { name: "Specific hosts" }));

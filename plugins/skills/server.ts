@@ -1,6 +1,24 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { AgentSkills, SkillRegistry } from "@get-bb/plugin/experimental";
+import { definePlugin } from "@get-bb/plugin/server";
+import { agentSkills } from "./agent-skills.js";
+import { SkillsScreen } from "./contract.js";
 
-export default function plugin(bb: BbPluginApi) {
-  // oxlint-disable-next-line typescript/no-meaningless-void-operator -- marks an intentionally unused binding
-  void bb;
-}
+export default definePlugin({
+  optional: [SkillRegistry],
+  provides: [AgentSkills, SkillsScreen],
+  apply(ctx) {
+    ctx.provide(AgentSkills, agentSkills);
+    let marketplace = false;
+    const screen = ctx.provide(SkillsScreen, {
+      marketplace: () => marketplace,
+    });
+    const show = (on: boolean) => {
+      marketplace = on;
+      screen.refresh("marketplace");
+    };
+    ctx.inject([SkillRegistry], () => {
+      show(true);
+      return () => show(false);
+    });
+  },
+});

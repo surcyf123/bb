@@ -1,6 +1,7 @@
 import type {
   ClientTurnRequestId,
   DynamicTool,
+  DynamicToolNamespace,
   InstructionMode,
   PendingInteractionPayload,
   PendingInteractionResolution,
@@ -27,10 +28,18 @@ interface PluginServerBridgeSessionParams {
   threadId: string;
   options: BridgeExecutionOptions;
   dynamicTools: DynamicTool[];
+  /** Every namespace of the thread's tool sources, sorted by name, also those
+   * no tool in `dynamicTools` has right now. A bridge that groups its tools
+   * can keep a group's place while its tools change. */
+  dynamicToolNamespaces?: DynamicToolNamespace[];
   instructionMode: InstructionMode;
 }
 
-/** `thread/start` as a function call: the host bridge's params without `cwd`. */
+/**
+ * `thread/start` as a function call: the host bridge's params without `cwd`.
+ * bb also starts a thread again after its context was cleared; the provider
+ * thread it gets then must hold none of the old one's messages.
+ */
 export type PluginServerBridgeThreadStartParams =
   PluginServerBridgeSessionParams;
 
@@ -52,6 +61,8 @@ export interface PluginServerBridgeTurnStartParams {
    * outlives turns, so this is how a list that changed (a plugin loaded,
    * reloaded or disabled) reaches a thread that is already open. */
   dynamicTools: DynamicTool[];
+  /** As in `thread/start`, as they are at this turn. */
+  dynamicToolNamespaces?: DynamicToolNamespace[];
 }
 
 /**
@@ -142,6 +153,24 @@ export interface PluginServerBridgeAttachment {
   bytes: Uint8Array;
 }
 
+/** A file the agent read or made, to keep with a thread so that the person
+ * can see it: a picture a tool showed the model, say. */
+export interface PluginServerBridgeAttachmentWriteRequest {
+  threadId: string;
+  /** The name to keep it under; only its last part is used, made safe for
+   * any file system. */
+  name: string;
+  mimeType: string | null;
+  bytes: Uint8Array;
+}
+
+export interface PluginServerBridgeWrittenAttachment {
+  /** Where core keeps it, among the attachments of the thread's project: the
+   * `path` an `imageView` item names to show it. The same bytes under the
+   * same name give the same path, so writing again is safe. */
+  path: string;
+}
+
 /**
  * What core hands a server-placed bridge. The directions a host bridge writes
  * to stdout arrive here as function calls.
@@ -170,6 +199,13 @@ export interface PluginServerBridgeHost {
   readAttachment(
     request: PluginServerBridgeAttachmentRequest,
   ): Promise<PluginServerBridgeAttachment>;
+  /** Keep a file with the thread, where core keeps the files attached to its
+   * messages, for as long as the thread is kept. A server bridge has no
+   * machine to put a picture on, so this is how an `imageView` item of
+   * its can show one. Rejects for a file over the attachment size limit. */
+  writeAttachment(
+    request: PluginServerBridgeAttachmentWriteRequest,
+  ): Promise<PluginServerBridgeWrittenAttachment>;
 }
 
 /**
@@ -182,6 +218,10 @@ export interface PluginServerBridgeHost {
 export interface PluginServerBridgeModel {
   id: string;
   displayName: string;
+  /** Underlying provider for a bridge that offers models from multiple sources. */
+  routeProviderId?: string;
+  /** Human-readable name for the picker; defaults to the route provider ID. */
+  routeProviderLabel?: string;
   description: string;
   /** Lowest to highest. Non-empty. */
   supportedReasoningEfforts: readonly {

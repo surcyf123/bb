@@ -1,5 +1,59 @@
 # Frontend registration and major surfaces
 
+## Frontend Context preview
+
+SDK `>=0.6.313` bundles the plugin helper. For plugin `board`:
+
+```tsx
+import { definePlugin } from "@get-bb/plugin-sdk/next";
+import { defineSlot, settingsSection } from "@get-bb/plugin-sdk/next/app";
+
+export default definePlugin({
+  runtime: "app",
+  inject: ["slots"],
+  apply(ctx) {
+    const items = defineSlot<{ label: string }>("board:items");
+    const Items = ctx.slots.declare(items);
+    ctx.slots.register(settingsSection, {
+      id: "settings",
+      component: () => <Items input={{ label: "Board" }}>No items</Items>,
+    });
+  },
+});
+```
+
+Share the slot contract when possible; do not import the owner's UI. A string target still works:
+
+```tsx
+import { definePlugin } from "@get-bb/plugin-sdk/next";
+export default definePlugin({
+  runtime: "app",
+  inject: ["slots"],
+  apply(ctx) {
+    ctx.slots.register("board:items", {
+      id: "summary",
+      order: 10,
+      component: ({ label }: { label: string }) => <span>{label} summary</span>,
+    });
+  },
+});
+```
+
+The host supplies the owner's plugin id. Only the declaring generation can
+render the outlet. Registrations may arrive first; their components mount with
+their own plugin identity, CSS, error boundary and hooks. Removing an owner
+unmounts its subtree, not other plugins. React effects belong in components.
+Use `ctx.effect("id", ({ signal }) => start(signal))` for entry-wide work:
+return a disposer as for a content script. Keep `apply` synchronous.
+
+Lower order comes first (default 0), then plugin id, then registration order.
+Pass `exclude={["other-plugin"]}` to omit contributors by plugin id. With
+`declare("items", { mode: "single" })` only the first remaining entry mounts.
+Children are the fallback when none match. Use a new local slot id for
+incompatible props. Never pass a bound SDK client or secrets as props.
+
+See client-context.md for typed React hooks and navigation.
+
 ## Frontend (`bb.app` entry)
 
 `app.tsx` default-exports `definePluginApp` from `@get-bb/plugin-sdk/app`.
@@ -281,6 +335,14 @@ sort it where its string falls. Inside a section slot `experimental_InfoSection`
 remembers it per registration. A crash removes only that row or section.
 `experimental_ThreadInfo` is the whole Info body (bb's tab registers it as its
 component); register it in a thread tab of your own to show the same rows.
+`experimental_ThreadInfoEnvironmentRows` (a row's props) draws only the rows in
+the environment, pull request and git groups, bb's Environment, Machine and
+Directory rows included, for the `environment` you pass. bb's Info tab draws a
+thread's own environment with it, and the Git plugin's Worktrees section draws
+each worktree of a thread without an environment with it, so a worktree reads
+like a thread running in it. Pass `omitRows` (`"environment"`,
+`"machine"`) to leave out those of bb's rows when your own headings already
+say what they say. It draws rows alone: put it in a column.
 
 ### Context beside a thread's composer
 

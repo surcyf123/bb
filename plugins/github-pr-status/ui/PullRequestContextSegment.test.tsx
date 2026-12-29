@@ -7,10 +7,11 @@ import {
   renderHook,
   screen,
 } from "@testing-library/react";
-import type { ExperimentalThreadContextSegmentReference } from "@get-bb/plugin-sdk/app";
+import type { ThreadContextSegmentReference } from "@get-bb/plugin/experimental-ui";
 import { Fragment, type ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { EnvironmentPullRequest, PullRequest } from "../contract";
+import { DiffPullRequest } from "./DiffPullRequest";
 import { PullRequestContextCardRow } from "./PullRequestContextCardRow";
 import { PullRequestInfoRow } from "./PullRequestInfoRow";
 import {
@@ -35,37 +36,45 @@ const sdk = vi.hoisted(() => ({
   isPending: false,
 }));
 
-vi.mock("@get-bb/plugin-sdk/app", () => {
+vi.mock("@get-bb/plugin/app", async (original) => ({
+  ...(await original<typeof import("@get-bb/plugin/app")>()),
+  useService: (service: { id: string }) =>
+    service.id === "navigate"
+      ? { openUrl: sdk.openUrl }
+      : service.id === "threads"
+        ? { observe: (id: string) => id }
+        : { refresh: sdk.mutate },
+  useObserve: (id?: string) =>
+    id
+      ? {
+          status: "ready",
+          thread: { workEnvironmentIds: sdk.workEnvironmentIds },
+        }
+      : undefined,
+  useObserveKeys: (_state: unknown, keys: readonly string[]) => {
+    if (keys.length > 0) sdk.readKeys.push([...keys]);
+    return { data: sdk.rows, error: null, loading: false };
+  },
+  useRefresh: () => ({ refresh: () => {}, refreshing: false }),
+  useMutation: () => ({ run: sdk.mutate, pending: sdk.isPending ? [[]] : [] }),
+}));
+vi.mock("@get-bb/plugin/ui", async (original) => ({
+  ...(await original<typeof import("@get-bb/plugin/ui")>()),
+  useSettings: () => ({ values: sdk.settings, isLoading: false }),
+}));
+vi.mock("@get-bb/plugin-sdk/app", () => ({ experimental_Icon: () => null }));
+vi.mock("@get-bb/plugin/experimental-ui", async (original) => {
   return {
-    experimental_useRpcKeyedQuery: (query: {
-      keys: string[];
-      enabled?: boolean;
-    }) => {
-      if (query.enabled !== false) sdk.readKeys.push(query.keys);
-      return { data: sdk.rows, error: null, refetch: async () => {} };
-    },
-    experimental_useRpcMutation: () => ({
-      mutate: sdk.mutate,
-      isPending: sdk.isPending,
-    }),
-    experimental_useThread: (threadId: string) =>
-      threadId === ""
-        ? { status: "notFound", thread: null }
-        : {
-            status: "ready",
-            thread: { workEnvironmentIds: sdk.workEnvironmentIds },
-          },
-    useBbNavigate: () => ({ openUrl: sdk.openUrl }),
-    useSettings: () => ({ values: sdk.settings, isLoading: false }),
-    experimental_copyToClipboard: async () => true,
-    experimental_useEnvironment: (environmentId: string) => {
+    ...(await original<typeof import("@get-bb/plugin/experimental-ui")>()),
+    copyToClipboard: async () => true,
+    useEnvironment: (environmentId: string) => {
       sdk.environmentReads.push(environmentId);
       const workspaceTag = sdk.tags[environmentId];
       return workspaceTag === undefined
         ? { status: "loading", environment: null }
         : { status: "ready", environment: { workspaceTag } };
     },
-    experimental_ThreadContextCardRow: ({
+    ThreadContextCardRow: ({
       label,
       title,
       trailing,
@@ -86,10 +95,10 @@ vi.mock("@get-bb/plugin-sdk/app", () => {
         {action}
       </div>
     ),
-    experimental_DetailRow: ({ children }: { children: ReactNode }) => (
+    DetailRow: ({ children }: { children: ReactNode }) => (
       <div data-detail-row="">{children}</div>
     ),
-    experimental_InfoSection: ({
+    InfoSection: ({
       label,
       count,
       children,
@@ -102,7 +111,7 @@ vi.mock("@get-bb/plugin-sdk/app", () => {
         {children}
       </section>
     ),
-    experimental_InfoList: <Item,>({
+    InfoList: <Item,>({
       items,
       getKey,
       renderItem,
@@ -166,7 +175,7 @@ const PARTS = {
 
 function renderPart(
   part: keyof typeof PARTS,
-  segments: readonly ExperimentalThreadContextSegmentReference[] = [SELF],
+  segments: readonly ThreadContextSegmentReference[] = [SELF],
   environment: { id: string } | null = { id: "env_1" },
 ) {
   const Part = PARTS[part];
@@ -368,6 +377,19 @@ describe("pull request context segment of a thread that runs in no environment",
       method: "merge",
     });
   });
+});
+
+it("shows the selected worktree's PR in Git without forcing a refresh or retaining a stale link", () => {
+  show(PULL_REQUEST);
+  const view = render(<DiffPullRequest environmentId="env_1" />);
+  const link = screen.getByRole("link", { name: /Pull request #128/ });
+  expect(link.getAttribute("href")).toBe(PULL_REQUEST.url);
+  fireEvent.click(link);
+  expect(sdk.openUrl).toHaveBeenCalledWith(PULL_REQUEST.url);
+  view.rerender(<DiffPullRequest environmentId="env_2" />);
+  expect(screen.queryByRole("link")).toBeNull();
+  expect(sdk.readKeys).toEqual([["env_1"], ["env_2"]]);
+  expect(sdk.mutate).not.toHaveBeenCalled();
 });
 
 describe("pull request context segment", () => {

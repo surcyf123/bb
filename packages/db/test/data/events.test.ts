@@ -36,6 +36,7 @@ import {
   getLatestThreadSequence,
   insertEvents,
   listContextWindowUsageRows,
+  listLatestThreadStateEventRowsByKinds,
   listLatestThreadStateEventRowsByThreadIds,
   deleteThreadEventSuffixInTransaction,
   listStoredConversationOutlineEventRows,
@@ -62,6 +63,7 @@ import {
   type ThreadPruningPolicy,
 } from "../../src/data/thread-pruning.js";
 import { createEnvironment } from "../../src/data/environments.js";
+import { bumpThreadEventRewriteGeneration } from "../../src/data/event-rewrite-generation.js";
 import { createProject } from "../../src/data/projects.js";
 import {
   archiveThread,
@@ -2419,6 +2421,81 @@ describe("events", () => {
         deleteSequences,
       };
     }
+
+    it("shares per-kind results with single-kind reads and retries a missing match", () => {
+      const {
+        db,
+        thread,
+        goalState,
+        otherState,
+        latestSequence,
+        deleteSequences,
+      } = setupLatestState();
+      const read = () =>
+        listLatestThreadStateEventRowsByKinds(db, {
+          threadId: thread.id,
+          kinds: [
+            "other-plugin/widget",
+            "provider-codex/goal",
+            "other-plugin/widget",
+          ],
+        }).map((row) => row.sequence);
+      insertEvents(db, noopNotifier, [
+        goalState(1),
+        goalState(2),
+        otherState(3),
+      ]);
+      expect(latestSequence()).toEqual([2]);
+      expect(read()).toEqual([2, 3]);
+      deleteSequences([2]);
+      expect(read()).toEqual([1, 3]);
+      expect(() =>
+        db.transaction(() => {
+          insertEvents(db, noopNotifier, [goalState(4)]);
+          expect(read()).toEqual([3, 4]);
+          throw new Error("roll back");
+        }),
+      ).toThrow("roll back");
+      insertEvents(db, noopNotifier, [otherState(4)]);
+      expect(read()).toEqual([1, 4]);
+      insertEvents(db, noopNotifier, [
+        {
+          threadId: thread.id,
+          sequence: 5,
+          type: "thread/goal/cleared",
+          ...threadEventFields,
+          data: JSON.stringify({}),
+        },
+        otherState(6),
+      ]);
+      expect(read()).toEqual([5, 6]);
+      expect(latestSequence()).toEqual([5]);
+      expect(
+        listLatestThreadStateEventRowsByKinds(db, {
+          threadId: thread.id,
+          kinds: [],
+        }),
+      ).toEqual([]);
+    });
+
+    it("rescans state rows after a rewind but not after pruning", () => {
+      const { db, thread, goalState, otherState, latestSequence } =
+        setupLatestState();
+      insertEvents(db, noopNotifier, [goalState(1), otherState(2)]);
+      expect(latestSequence()).toEqual([1]);
+      // Only a rescan of already-seen rows can notice this edit.
+      db.$client
+        .prepare("UPDATE events SET data = ? WHERE thread_id = ? AND sequence = 2")
+        .run(goalState(2).data, thread.id);
+
+      bumpThreadEventRewriteGeneration(db, thread.id, "none");
+      bumpThreadEventRewriteGeneration(db, thread.id, "completed-deltas");
+      expect(latestSequence()).toEqual([1]);
+      expect(db.transaction(() => latestSequence())).toEqual([1]);
+
+      bumpThreadEventRewriteGeneration(db, thread.id);
+      expect(latestSequence()).toEqual([2]);
+    });
 
     it("picks up newer matching state and goal events", () => {
       const { db, thread, goalState, otherState, latestSequence } =

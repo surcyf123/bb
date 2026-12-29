@@ -10,7 +10,7 @@ const repositoryRoot = resolve(import.meta.dirname, "../../..");
 function bundledSdkSpecifiers(bundle: string): string[] {
   const specifiers = new Set<string>();
   for (const match of bundle.matchAll(
-    /(?:from\s*|import\s*\(\s*|require\s*\(\s*)["'](@get-bb\/plugin-sdk[^"']*)["']/gu,
+    /(?:from\s*|import\s*\(\s*|require\s*\(\s*)["'](@get-bb\/plugin[^"']*)["']/gu,
   )) {
     specifiers.add(match[1] ?? "");
   }
@@ -64,7 +64,11 @@ describe("builtin server artifacts", () => {
       const imported: unknown = await import(
         `${pathToFileURL(built.jsPath).href}?test=${Date.now()}`
       );
-      expect(typeof Reflect.get(Object(imported), "default")).toBe("function");
+      const entry = Reflect.get(Object(imported), "default");
+      expect(entry).toMatchObject({
+        apiVersion: "plugin.1",
+        apply: expect.any(Function),
+      });
     },
     90_000,
   );
@@ -84,7 +88,9 @@ describe("builtin server artifacts", () => {
       await cp(source, root, {
         recursive: true,
         filter: (path) =>
-          !["node_modules", "dist", ".bundled-runtime"].includes(basename(path)),
+          !["node_modules", "dist", ".bundled-runtime"].includes(
+            basename(path),
+          ),
       });
       await symlink(
         join(source, "node_modules"),

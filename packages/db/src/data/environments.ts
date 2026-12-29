@@ -1,15 +1,16 @@
-import { and, asc, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, ne, or, placeholder, sql } from "drizzle-orm";
 import type {
   EnvironmentHolder,
   EnvironmentProviderSelection,
   EnvironmentStatus,
   JsonValue,
 } from "@bb/domain";
-import { areHostPathsEqual, environmentHolderPluginId, environmentHolderThreadId, threadEnvironmentHolder } from "@bb/domain";
-import type {
-  DbConnection,
-  DbQueryConnection,
-  DbTransaction,
+import { areHostPathsEqual, environmentHolderPluginId, environmentHolderThreadId, isWindowsHostPath, threadEnvironmentHolder } from "@bb/domain";
+import {
+  prepareCachedQuery,
+  type DbConnection,
+  type DbQueryConnection,
+  type DbTransaction,
 } from "../connection.js";
 import type { DbNotifier } from "../notifier.js";
 import { environments, threadEnvironmentLinks, threads } from "../schema.js";
@@ -315,14 +316,20 @@ export function listProviderLifecycleEnvironments(db: EnvironmentWriteConnection
 }
 
 export function findOtherLiveThreadAtEnvironmentPath(db: EnvironmentReadConnection, args: { hostId: string; path: string; threadId: string | null }): string | null {
-  return db.select({ id: threads.id }).from(environments).innerJoin(threads, eq(threads.environmentId, environments.id)).where(and(
+  const lookup = db.select({ id: threads.id }).from(environments);
+  const sameEnvironment = eq(threads.environmentId, environments.id);
+  const filters = and(
     eq(environments.hostId, args.hostId),
     hostPathEquals(environments.path, args.path),
     ne(environments.status, "destroyed"),
     liveThread,
     inArray(threads.status, ["starting", "active", "idle", "stopping"]),
     args.threadId === null ? undefined : ne(threads.id, args.threadId),
-  )).limit(1).get()?.id ?? null;
+  );
+  const matches = isWindowsHostPath(args.path)
+    ? lookup.innerJoin(threads, sameEnvironment).where(filters)
+    : lookup.crossJoin(threads).where(and(sameEnvironment, filters));
+  return matches.limit(1).get()?.id ?? null;
 }
 
 /**
@@ -340,8 +347,16 @@ export function listEnvironmentsHeldByThread(db: EnvironmentReadConnection, thre
   return db.select().from(environments).where(and(eq(environments.heldBy, threadEnvironmentHolder(threadId)), ne(environments.status, "destroyed"))).all();
 }
 
+const prepareFindLiveThread = (db: DbQueryConnection) =>
+  db
+    .select({ id: threads.id })
+    .from(threads)
+    .where(and(eq(threads.environmentId, placeholder("environmentId")), threadHoldsEnvironment))
+    .limit(1)
+    .prepare();
+
 export function environmentHasLiveThreads(db: EnvironmentWriteConnection, environmentId: string): boolean {
-  return db.select({ id: threads.id }).from(threads).where(and(eq(threads.environmentId, environmentId), threadHoldsEnvironment)).limit(1).get() !== undefined;
+  return prepareCachedQuery(db, prepareFindLiveThread).get({ environmentId }) !== undefined;
 }
 
 export function releaseFinishedEnvironmentPreparationOwners(db: EnvironmentWriteConnection): void {

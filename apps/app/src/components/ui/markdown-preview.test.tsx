@@ -453,6 +453,38 @@ describe("MarkdownPreview", () => {
     expect(container.querySelector("ol")?.getAttribute("start")).toBe("2");
   });
 
+  it("preserves task markers only on checklist rows in a mixed list", () => {
+    const { container } = render(
+      <MarkdownPreview
+        content={"- Release\n  - [x] Build\n  - [ ] Test\n- Notes"}
+      />,
+    );
+    const tasks = container.querySelectorAll("li.task-list-item");
+    expect(Array.from(tasks, (item) => item.textContent?.trim())).toEqual([
+      "Build",
+      "Test",
+    ]);
+    expect(
+      container.querySelectorAll("li.task-list-item > input:checked"),
+    ).toHaveLength(1);
+  });
+
+  it("keeps single-line fences without a language separate from inline code", () => {
+    const content =
+      "`pnpm` commands\n\n```\npnpm install\n```\n\n```\npnpm test\n```";
+    const { container } = render(<MarkdownPreview content={content} />);
+    const blocks = container.querySelectorAll("pre code");
+
+    expect(requireElement(container, "p code").textContent).toBe("pnpm");
+    expect(Array.from(blocks, (code) => code.textContent)).toEqual([
+      "pnpm install",
+      "pnpm test",
+    ]);
+    for (const name of ["Copy code", "Wrap lines"]) {
+      expect(screen.getAllByRole("button", { name })).toHaveLength(2);
+    }
+  });
+
   it("HTML-escapes fenced code so it cannot inject markup", () => {
     const { container } = render(
       <MarkdownPreview
@@ -714,7 +746,7 @@ describe("MarkdownPreview", () => {
       <MarkdownPreview
         allowHtml
         content={
-          '<video controls poster="poster.png" title="Demo"><source src="clips/demo.mp4" type="video/mp4"></video>\n\n![image](still.mp4)\n\n[download](clips/demo.mp4)'
+          '<video controls poster="poster.png" title="Demo"><source src="clips/demo.mp4" type="video/mp4"></video>\n\n![image](still.png)\n\n[download](clips/demo.mp4)'
         }
         linkRouting={{
           localImage: {

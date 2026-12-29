@@ -258,6 +258,20 @@
     }
   }
 
+  [data-markdown-preview] ul > .task-list-item {
+    position: relative;
+    list-style: none;
+
+    & > input[type="checkbox"]:first-child,
+    & > p:first-child > input[type="checkbox"]:first-child {
+      position: absolute;
+      inset-inline-start: calc(-5 * var(--spacing));
+      top: calc((1lh - 1em) / 2);
+      width: 1em;
+      height: 1em;
+    }
+  }
+
   [data-composer-box] {
     container: promptbox / inline-size;
   }
@@ -426,6 +440,32 @@
 @container plugin-shelf (min-width: 49rem) {
   [data-plugin-shelf-grid] {
     grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+/* On short screens (phones in landscape) the fixed controls can crowd out
+   every model, in both the drawer and the popover. */
+@media (min-width: 24rem) and (max-height: 32rem) {
+  .model-picker-body {
+    flex-direction: row;
+  }
+
+  .model-picker-body > .model-picker-settings:not(:empty) {
+    display: block;
+    flex: 1;
+    min-width: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    border-inline-start: 1px solid var(--border);
+  }
+
+  .model-picker-body > .model-picker-settings > :first-child {
+    border-top-width: 0;
+  }
+
+  .model-picker-popover:has(.model-picker-settings:not(:empty)) {
+    width: 34rem;
+    max-width: calc(100vw - 1rem);
   }
 }
 

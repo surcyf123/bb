@@ -7,6 +7,7 @@ import { getEnvironment, getHost, getProject } from "@bb/db";
 import { PLUGIN_DYNAMIC_INSTRUCTIONS_MAX_CHARS } from "@get-bb/plugin-sdk/internal/host-policy";
 import type {
   DynamicTool,
+  DynamicToolNamespace,
   InstructionMode,
   PermissionEscalation,
   Thread,
@@ -100,6 +101,12 @@ interface DynamicToolContribution {
   pluginId: string | null;
 }
 
+// Only agents in the bb server group tools; a machine's agent gets none.
+function withoutNamespace(tool: DynamicTool): DynamicTool {
+  const { namespace, ...rest } = tool;
+  return namespace === undefined ? tool : rest;
+}
+
 function resolveDynamicTools(
   pluginTools: ReturnType<typeof listPluginAgentTools>,
 ): DynamicToolContribution[] {
@@ -160,7 +167,7 @@ export async function resolveServerPlacedRuntimeConfig(
   Pick<
     ResolvedThreadRuntimeCommandConfig,
     "dynamicTools" | "instructionMode" | "instructions"
-  >
+  > & { dynamicToolNamespaces: DynamicToolNamespace[] }
 > {
   const { thread } = args;
   const project = getProject(deps.db, thread.projectId);
@@ -198,7 +205,7 @@ export async function resolveServerPlacedRuntimeConfig(
       },
     },
     skillIdsByPlugin: await discoverPluginSkillIds(deps.logger, {
-      pluginSkillRoots: getPluginSkillRootContributions(),
+      pluginSkillRoots: getPluginSkillRootContributions("agent-configuration"),
       skillTreeRegistry: deps.skillTreeRegistry,
     }),
   });
@@ -239,6 +246,7 @@ export async function resolveServerPlacedRuntimeConfig(
   }
   return {
     dynamicTools: configuration.tools.map((contribution) => contribution.tool),
+    dynamicToolNamespaces: configuration.toolNamespaces,
     instructionMode: "append",
     instructions: instructionSections.join("\n\n"),
   };
@@ -288,9 +296,8 @@ export async function resolveThreadRuntimeCommandConfig(
       .map((folder) => folder.path),
     threadId: args.thread.id,
   });
-  const pluginSkillRoots = getPluginSkillRootContributions();
   const skillIdsByPlugin = await discoverPluginSkillIds(deps.logger, {
-    pluginSkillRoots,
+    pluginSkillRoots: getPluginSkillRootContributions("agent-configuration"),
     skillTreeRegistry: deps.skillTreeRegistry,
   });
   const pluginContext = {
@@ -364,6 +371,9 @@ export async function resolveThreadRuntimeCommandConfig(
   markTurnTraceSpan("runtimeConfig.env");
   const injectedSkillSources = (
     await resolveSkillCatalog(deps, {
+      threadId: args.thread.id,
+      projectId: args.thread.projectId,
+      providerId: args.thread.providerId,
       projectSkillSources: workspaceAgentContext.projectSkillSources,
       sharedSkillSources: workspaceAgentContext.sharedSkills.runtimeSources,
       pluginSkillSelections: conditionalConfiguration.selectedSkillIdsByPlugin,
@@ -376,8 +386,8 @@ export async function resolveThreadRuntimeCommandConfig(
   const dynamicToolContributions = resolveDynamicTools(
     conditionalConfiguration.tools,
   );
-  const dynamicTools = dynamicToolContributions.map(
-    (contribution) => contribution.tool,
+  const dynamicTools = dynamicToolContributions.map((contribution) =>
+    withoutNamespace(contribution.tool),
   );
   const instructionSections: string[] = [];
   const reposInsideFolders =

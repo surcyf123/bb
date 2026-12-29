@@ -66,7 +66,10 @@ function toModelPickerOption(
     value: model.model,
     label: formatModelLabel(model.displayName || model.model),
     ...(model.routeProviderId
-      ? { routeProviderId: model.routeProviderId }
+      ? {
+          routeProviderId: model.routeProviderId,
+          routeProviderLabel: model.routeProviderLabel,
+        }
       : {}),
     ...(conflict === null
       ? {}
@@ -173,6 +176,7 @@ export function resolveModelCatalogSelection({
     (effort, index) => ({
       value: effort.reasoningEffort,
       label: reasoningLabels[index] ?? effort.reasoningEffort,
+      description: effort.description,
     }),
   );
 

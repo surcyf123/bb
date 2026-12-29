@@ -4,9 +4,11 @@ import { join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai/models";
 import { PNG } from "pngjs";
+import { startHost, type HostClient } from "@get-bb/plugin/testing/host";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import host from "../host.js";
 import { PICTURE_MAX_BYTES, PICTURES_PER_MESSAGE } from "./attachments.js";
+import { MachineHost, MAX_READ_CHARS } from "./machine-contract.js";
 import {
   PICTURE_DETAIL,
   pictureResult,
@@ -36,13 +38,10 @@ function drawn(width: number, height: number, noise: boolean): Uint8Array {
   return PNG.sync.write(image, { colorType: 2 });
 }
 
-type HostRead = (input: {
-  path: string;
-  picture?: PictureSight["limits"] | null;
-}) => Promise<Record<string, unknown>>;
-
-const read = (host as unknown as { handlers: { read: HostRead } }).handlers
-  .read;
+const machine = startHost(host);
+const read = (
+  input: Parameters<HostClient<typeof MachineHost>["read"]>[0],
+): Promise<Record<string, unknown>> => machine.service(MachineHost).read(input);
 
 describe("read on the machine", () => {
   let directory: string;
@@ -57,6 +56,7 @@ describe("read on the machine", () => {
   });
 
   afterAll(async () => {
+    await machine.stop();
     await rm(directory, { recursive: true, force: true });
   });
 
@@ -90,6 +90,17 @@ describe("read on the machine", () => {
       content: "these are notes\n",
       truncated: false,
     });
+  });
+
+  it("gives a long text file in parts that make up the whole, and says when more follows", async () => {
+    const path = join(directory, "long.txt");
+    const whole = "0123456789".repeat(MAX_READ_CHARS / 10) + "the end\n";
+    await writeFile(path, whole);
+    const first = await read({ path });
+    expect(first).toMatchObject({ truncated: true, chars: whole.length });
+    const second = await read({ path, offset: MAX_READ_CHARS });
+    expect(second).toMatchObject({ content: "the end\n", truncated: false });
+    expect(`${first.content}${second.content}`).toBe(whole);
   });
 
   it("makes a large picture fit the limits it is given", async () => {
@@ -150,7 +161,11 @@ describe("the result of reading a picture", () => {
       },
       { type: "image", data: "AAAA", mimeType: "image/jpeg" },
     ]);
-    expect(result.details).toEqual({ machine: "bee", path: PICTURE.path });
+    expect(result.details).toEqual({
+      machine: "bee",
+      path: PICTURE.path,
+      pictureNames: [PICTURE.path],
+    });
     expect(result.structuredOutput).toMatchObject({
       picture: {
         mimeType: "image/png",
@@ -288,6 +303,7 @@ describe("the pictures a script read", () => {
             label: `picture ${call.id}`,
             data: `DATA${call.id}`,
             mimeType: "image/png",
+            ...(call.id === 2 ? {} : { name: `/tmp/shot-${call.id}.png` }),
           },
         }),
       ]),
@@ -320,6 +336,11 @@ describe("the pictures a script read", () => {
     expect(result.output?.at(-1)).toEqual({
       type: "text",
       text: `\n2 more pictures read by the script are not shown: a script shows at most ${PICTURES_PER_MESSAGE}. Read them in another script.`,
+    });
+    expect(result.details).toMatchObject({
+      pictureNames: calls
+        .slice(0, PICTURES_PER_MESSAGE)
+        .map((call) => (call.id === 2 ? "" : `/tmp/shot-${call.id}.png`)),
     });
   });
 });

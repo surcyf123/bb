@@ -1,16 +1,17 @@
-import type { ReactNode } from "react";
+import { Shell } from "@get-bb/plugin";
+import { definePlugin } from "@get-bb/plugin/app";
 import {
-  definePluginApp,
-  experimental_hasServers,
-  experimental_useServers,
-  type ExperimentalServer,
-  type ExperimentalSidebarFooterDisclosureProps,
-} from "@get-bb/plugin-sdk/app";
+  hasServers,
+  useServers,
+  type Server,
+  type SidebarFooterDisclosureProps,
+} from "@get-bb/plugin/experimental-ui";
+import type { ReactNode } from "react";
 import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 
-const SERVER_KIND_ICON: Record<ExperimentalServer["kind"], string> = {
+const SERVER_KIND_ICON: Record<Server["kind"], string> = {
   local: "Laptop",
   account: "Cloud",
   custom: "Globe",
@@ -29,8 +30,8 @@ function focusOnMount(row: HTMLButtonElement | null): void {
   row?.focus({ preventScroll: true });
 }
 
-function ServerSwitcher({ dismiss }: ExperimentalSidebarFooterDisclosureProps) {
-  const choices = experimental_useServers();
+function ServerSwitcher({ dismiss }: SidebarFooterDisclosureProps) {
+  const choices = useServers();
   if (choices === null) return null;
   const focusedServer =
     choices.servers.find((server) => server.active) ?? choices.servers[0];
@@ -145,13 +146,16 @@ function ServerAction({
   );
 }
 
-export default definePluginApp((app) => {
-  if (!experimental_hasServers()) return;
-  app.experimental_sidebarFooter.register({
-    kind: "disclosure",
-    id: "servers",
-    label: "Servers",
-    icon: "ComputerCloud",
-    component: ServerSwitcher,
-  });
+export default definePlugin({
+  inject: [Shell],
+  apply(ctx) {
+    if (!hasServers()) return;
+    ctx.shell.sidebarFooter.add({
+      kind: "disclosure",
+      id: "servers",
+      label: "Servers",
+      icon: "ComputerCloud",
+      component: ServerSwitcher,
+    });
+  },
 });

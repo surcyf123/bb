@@ -3,48 +3,68 @@ import type { DbConnection, DbQueryConnection } from "../connection.js";
 import { threadConversationOutlines } from "../schema.js";
 
 const generationsByThreadId = new Map<string, number>();
-const structuralGenerationsByThreadId = new Map<string, number>();
+
+export type ConversationOutlineRewrite = "none" | "completed-deltas" | "any";
+
+export interface ConversationOutlineRewriteGenerations {
+  all: number;
+  exceptCompletedDeltas: number;
+}
+
+const UNCHANGED_OUTLINE_GENERATIONS: ConversationOutlineRewriteGenerations = {
+  all: 0,
+  exceptCompletedDeltas: 0,
+};
+const outlineGenerationsByThreadId = new Map<
+  string,
+  ConversationOutlineRewriteGenerations
+>();
 
 export function getThreadEventRewriteGeneration(threadId: string): number {
   return generationsByThreadId.get(threadId) ?? 0;
 }
 
-export function getThreadEventStructuralGeneration(threadId: string): number {
-  return structuralGenerationsByThreadId.get(threadId) ?? 0;
+export function getConversationOutlineRewriteGenerations(
+  threadId: string,
+): ConversationOutlineRewriteGenerations {
+  return (
+    outlineGenerationsByThreadId.get(threadId) ?? UNCHANGED_OUTLINE_GENERATIONS
+  );
 }
 
 export function bumpThreadEventRewriteGeneration(
   db: DbQueryConnection,
   threadId: string,
-  cause: "rewrite" | "prune" = "rewrite",
+  outlineRewrite: ConversationOutlineRewrite = "any",
 ): void {
-  if (cause === "rewrite") {
-    structuralGenerationsByThreadId.set(
-      threadId,
-      getThreadEventStructuralGeneration(threadId) + 1,
-    );
-  }
-  db.delete(threadConversationOutlines)
-    .where(eq(threadConversationOutlines.threadId, threadId))
-    .run();
   generationsByThreadId.set(
     threadId,
     getThreadEventRewriteGeneration(threadId) + 1,
   );
+  if (outlineRewrite === "none") return;
+  db.delete(threadConversationOutlines)
+    .where(eq(threadConversationOutlines.threadId, threadId))
+    .run();
+  const previous = getConversationOutlineRewriteGenerations(threadId);
+  outlineGenerationsByThreadId.set(threadId, {
+    all: previous.all + 1,
+    exceptCompletedDeltas:
+      previous.exceptCompletedDeltas + (outlineRewrite === "any" ? 1 : 0),
+  });
 }
 
 export function syncThreadEventRewriteGeneration(
   threadId: string,
   generation: number,
-  structuralGeneration: number,
+  outlineGenerations: ConversationOutlineRewriteGenerations,
 ): void {
   generationsByThreadId.set(threadId, generation);
-  structuralGenerationsByThreadId.set(threadId, structuralGeneration);
+  outlineGenerationsByThreadId.set(threadId, outlineGenerations);
 }
 
 export function forgetThreadEventRewriteGenerations(): void {
   generationsByThreadId.clear();
-  structuralGenerationsByThreadId.clear();
+  outlineGenerationsByThreadId.clear();
 }
 
 let dataVersionPinned = false;

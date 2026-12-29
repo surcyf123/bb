@@ -5,7 +5,7 @@ import {
   pendingInteractionNetworkPermissionsSchema,
   type PendingInteractionCommandAction,
   jsonRpcEnvelopeSchema,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@get-bb/plugin/provider-bridge";
 import { z } from "zod";
 import { codexAsyncQuestionSchema } from "./extension-kinds.js";
 
@@ -462,6 +462,13 @@ export const codexHandledThreadItemSchema = z.discriminatedUnion("type", [
       id: z.string(),
       query: z.string(),
       action: codexWebSearchActionSchema.nullable(),
+    })
+    .passthrough(),
+  z
+    .object({
+      type: z.literal("sleep"),
+      id: z.string(),
+      durationMs: z.number().int().nonnegative(),
     })
     .passthrough(),
   z

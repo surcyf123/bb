@@ -18,7 +18,14 @@
   "compatibility_flags": ["nodejs_compat"],
   "main": "./src/server-entry.ts",
   "workers_dev": false,
-  "observability": { "enabled": true },
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": false,
+      "head_sampling_rate": 1,
+    },
+  },
   "vars": {
     "BASE_DOMAIN": "vibecodethis.site",
     "APP_URL": "https://vibecodethis.site",
@@ -57,6 +64,7 @@
   // The route answers 404 until the bucket exists, so this binding can land
   // before the bucket is provisioned.
   "r2_buckets": [
+    { "binding": "MODEL_CATALOG", "bucket_name": "bb-models-staging" },
     {
       "binding": "MARKETPLACE",
       "bucket_name": "bb-marketplace-staging",
@@ -77,7 +85,14 @@
     "production": {
       "name": "bb-web",
       "workers_dev": true,
-      "observability": { "enabled": true },
+      "observability": {
+        "enabled": true,
+        "logs": {
+          "enabled": true,
+          "invocation_logs": false,
+          "head_sampling_rate": 1,
+        },
+      },
       // Override the inherited staging custom domain; prod domains attach at
       // cutover. Never leave this to inheritance — a prod deploy would steal
       // vibecodethis.site from bb-web-staging.
@@ -114,6 +129,7 @@
         ],
       },
       "r2_buckets": [
+        { "binding": "MODEL_CATALOG", "bucket_name": "bb-models" },
         {
           "binding": "MARKETPLACE",
           "bucket_name": "bb-marketplace",

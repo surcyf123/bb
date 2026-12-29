@@ -38,9 +38,10 @@ import {
   readOrCreateAccessSigningKey,
   readOrCreateLocalAccessToken,
 } from "../../../apps/server/src/services/access/access-service.js";
-import { createAiServiceRegistry } from "../../../apps/server/src/services/ai/ai-service-registry.js";
+import { createTestAiServices } from "../../../apps/server/test/helpers/ai-services.js";
 import { PendingInteractionLifecycle } from "../../../apps/server/src/services/interactions/pending-interactions.js";
 import { createMachineAuthService } from "../../../apps/server/src/services/machine-auth.js";
+import { createStoredTimelines } from "../../../apps/server/src/services/threads/stored-timelines.js";
 import { createThreadTokens } from "../../../apps/server/src/services/threads/thread-tokens.js";
 import {
   createProviderRegistryService,
@@ -57,6 +58,10 @@ import {
 } from "../../../apps/server/src/services/skills/builtin-skills-copy.js";
 import { SkillTreeRegistry } from "../../../apps/server/src/services/skills/injected-skills.js";
 import { PluginHostArtifactRegistry } from "../../../apps/server/src/services/plugins/plugin-host-artifact-registry.js";
+import {
+  PluginToolCallRegistry,
+  setPluginToolCallRegistry,
+} from "../../../apps/server/src/services/plugins/plugin-tool-calls.js";
 import { createAppUpdateService } from "../../../apps/server/src/services/system/app-update.js";
 import { createScheduledAppUpdateService } from "../../../apps/server/src/services/system/app-update-schedule.js";
 import { createAppUpdateSendHold } from "../../../apps/server/src/services/system/app-update-send-hold.js";
@@ -66,7 +71,11 @@ import { createProjectSkillIndexCache } from "../../../apps/server/src/services/
 import { createProviderLiveCommandsCache } from "../../../apps/server/src/services/providers/provider-live-commands.js";
 import { createBbAppManagedConfigReloader } from "../../../apps/server/src/services/system/bb-app-managed-config.js";
 import { createNoopTelemetryService } from "../../../apps/server/src/services/system/telemetry.js";
-import { TerminalSessionLifecycle } from "../../../apps/server/src/services/terminals/terminal-session-lifecycle.js";
+import { createTestAgentSkills } from "../../../apps/server/test/helpers/agent-skills.js";
+import { createTestPromptHistory } from "../../../apps/server/test/helpers/prompt-history.js";
+import { createTestSkillRegistry } from "../../../apps/server/test/helpers/skill-registry.js";
+import { createTestTerminalSessions } from "../../../apps/server/test/helpers/terminals.js";
+import { TerminalShells } from "../../../apps/server/src/services/terminals/terminal-shells.js";
 import type {
   ServerLogger,
   ServerRuntimeConfig,
@@ -241,13 +250,18 @@ async function startIntegrationServer(
     isDevelopment: false,
     performanceDiagnosticsAvailable: false,
   };
-  const terminalSessions = new TerminalSessionLifecycle({
+  const terminalShells = new TerminalShells({
     attachTimeoutMs: 50,
     config,
     db,
     hub,
-    logger: testLogger,
     openTimeoutMs: 50,
+  });
+  const terminalSessions = createTestTerminalSessions({
+    db,
+    hub,
+    logger: testLogger,
+    shells: terminalShells,
   });
   const machineAuth = await createMachineAuthService({
     dataDir: serverDataDir,
@@ -266,13 +280,16 @@ async function startIntegrationServer(
     logger: testLogger,
   });
   const telemetry = createNoopTelemetryService();
+  const agentSkills = createTestAgentSkills(testLogger);
   const skillTreeRegistry = new SkillTreeRegistry();
   const providerRegistry = createProviderRegistryService({});
   await registerFirstPartyProviders(providerRegistry);
   const pluginHostArtifacts = new PluginHostArtifactRegistry();
   await registerFakeProviders(providerRegistry, pluginHostArtifacts);
   await recordFirstPartyProviderBridgeArtifacts(pluginHostArtifacts);
-  const aiServices = createAiServiceRegistry();
+  const aiServices = createTestAiServices(() =>
+    hub.notifySystem(["config-changed"]),
+  );
   const pendingInteractions = new PendingInteractionLifecycle({
     config,
     db,
@@ -284,6 +301,7 @@ async function startIntegrationServer(
     providerRegistry,
     pluginHostArtifacts,
     aiServices,
+    agentSkills,
     skillTreeRegistry,
     telemetry,
     terminalSessions,
@@ -325,6 +343,7 @@ async function startIntegrationServer(
         pendingInteractions,
         pluginHostArtifacts,
         providerRegistry,
+        agentSkills,
         skillTreeRegistry,
         telemetry,
         terminalSessions,
@@ -375,12 +394,24 @@ async function startIntegrationServer(
     threadTokens,
     pendingInteractions,
     sharedPorts,
+    agentSkills,
     skillTreeRegistry,
     telemetry,
+    skillRegistry: createTestSkillRegistry(),
+    promptHistory: createTestPromptHistory(db),
+    storedTimelines: createStoredTimelines({
+      config,
+      db,
+      hub,
+      logger: testLogger,
+      providerRegistry,
+    }),
     terminalSessions,
+    terminalShells,
     walCheckpointer,
     watchInterests,
   };
+  setPluginToolCallRegistry(new PluginToolCallRegistry({ logger: testLogger }));
   const { app, closeWebSockets, injectWebSocket, pluginService } = createApp(
     serverDeps,
     options.staticDir === undefined

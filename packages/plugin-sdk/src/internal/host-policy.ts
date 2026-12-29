@@ -1,7 +1,34 @@
+import { decisionEvents } from "../decision-events.js";
+export { dispatchSerial } from "../local-events.js";
+import {
+  background,
+  cli,
+  legacy,
+  logger,
+  settings,
+  storage,
+  threads,
+  hosts,
+  environments,
+  agents,
+  providers,
+  workspace,
+  files,
+  terminals,
+  system,
+  preferences,
+  projects,
+} from "../injection.js";
+export { createContextRuntime } from "./context-runtime.js";
+export { readTags } from "./read-tags.js";
+export { bindBackground } from "../background.js";
+export { createWatch } from "./stream-owner.js";
+export { createProducts } from "./thread-service.js";
 import type { ContractTagDeclarations } from "./rpc-tags.js";
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import { z } from "zod";
+import { publishedSchema } from "./published-schema.js";
 import {
   isNamespacedGlyph,
   isPluginOwnedIconPath,
@@ -31,6 +58,8 @@ import {
 } from "@bb/domain";
 import { PLUGIN_CLI_OUTPUT_MAX_BYTES } from "../backend-contract.js";
 import type {
+  PluginBackground,
+  PluginAgentConfigurationContext,
   PluginAgentToolContext,
   PluginRowPresentation,
   PluginAgentToolResult,
@@ -40,6 +69,7 @@ import type {
   PluginCliOutputLimitError,
   PluginCliRegistration,
   PluginEnvironmentProviderDeclaration,
+  PluginHooks,
   PluginHookHandler,
   PluginHookName,
   PluginHttpAuthMode,
@@ -49,6 +79,7 @@ import type {
   PluginMentionTrigger,
   PluginMachineProviderDeclaration,
   ServerAccessProviderDeclaration,
+  ServerAccessRouteKind,
   PluginProviderCapabilities,
   PluginProviderComposerAction,
   PluginProviderActiveTurnDisplay,
@@ -72,10 +103,8 @@ import type {
   ExperimentalPluginRpcHandlerContext,
   PluginRpcError,
   PluginRpcMethodContract,
-  PluginRpcValidationIssue,
   StandardSchemaV1,
   StandardSchemaV1Issue,
-  StandardSchemaV1Result,
 } from "../rpc-contract.js";
 import { sliceUtf16Head } from "@bb/text-utils";
 
@@ -450,6 +479,31 @@ export function validateSettingsUpdate(
     }
   }
   return errors;
+}
+
+/**
+ * Replace stored values that a setting's schema no longer accepts with its
+ * default, except for the settings named in `kept`.
+ */
+export function acceptedSettings<
+  T extends Readonly<Record<string, PluginSettingValue | undefined>>,
+>(
+  descriptors: PluginSettingDescriptors,
+  values: T,
+  kept: readonly string[],
+  onRejected: (error: string) => void = () => {},
+): T {
+  const accepted: Record<string, PluginSettingValue | undefined> = {
+    ...values,
+  };
+  for (const [key, value] of Object.entries(values)) {
+    if (value === undefined || kept.includes(key)) continue;
+    const [error] = validateSettingsUpdate(descriptors, { [key]: value });
+    if (error === undefined) continue;
+    accepted[key] = descriptors[key]?.default;
+    onRejected(error);
+  }
+  return accepted as T;
 }
 
 export function coerceStoredPluginSettingValue(
@@ -1838,49 +1892,6 @@ export function readRpcPublicationOptions(value: unknown) {
   return rpcPublicationOptionsSchema.parse(value ?? {});
 }
 
-function publishedRpcSchema(
-  schema: StandardSchemaV1,
-  direction: "input" | "output",
-) {
-  const converter = schema["~standard"].jsonSchema;
-  if (converter === undefined || typeof converter[direction] !== "function") {
-    throw new Error(
-      "discoverable RPC requires Standard JSON Schema export support",
-    );
-  }
-  const serialized = JSON.stringify(
-    converter[direction]({ target: "draft-2020-12" }),
-  );
-  if (
-    serialized === undefined ||
-    new TextEncoder().encode(serialized).byteLength > 128 * 1024
-  ) {
-    throw new Error("published RPC schema must be JSON and at most 128 KiB");
-  }
-  const result = z
-    .record(z.string(), jsonValueSchema)
-    .parse(JSON.parse(serialized));
-  const inspect = (value: JsonValue): void => {
-    if (value === null || typeof value !== "object") return;
-    if (Array.isArray(value)) {
-      for (const item of value) inspect(item);
-      return;
-    }
-    for (const [key, item] of Object.entries(value)) {
-      if (
-        (key === "$ref" || key === "$dynamicRef") &&
-        typeof item === "string" &&
-        !item.startsWith("#")
-      ) {
-        throw new Error("published RPC schemas must use local references");
-      }
-      inspect(item);
-    }
-  };
-  inspect(result);
-  return result;
-}
-
 export function publishRpcMethod(
   method: string,
   contract: PluginRpcMethodContract,
@@ -1892,8 +1903,8 @@ export function publishRpcMethod(
       method,
       registrationDescription: options.experimental_description,
       methodDescription: contract.experimental_description ?? null,
-      inputSchema: publishedRpcSchema(contract.input, "input"),
-      outputSchema: publishedRpcSchema(contract.output, "output"),
+      inputSchema: publishedSchema(contract.input, "input"),
+      outputSchema: publishedSchema(contract.output, "output"),
     };
   } catch (error) {
     throw new Error(
@@ -2526,6 +2537,29 @@ export function pluginHookAlreadyRegisteredMessage(
   return `a "${hook}" hook handler is already registered by this plugin`;
 }
 
+export function createPluginHooks(
+  assertLive: () => void,
+  requestRecheck: (hook: PluginHookName) => void,
+) {
+  const records: { [K in PluginHookName]: PluginHookHandler<K> | null } = {
+    "message.dispatch": null,
+    "thread.delete_finalize": null,
+  };
+  const api: PluginHooks = {
+    on(hook, handler) {
+      assertLive();
+      if (records[hook] !== null)
+        throw Error(pluginHookAlreadyRegisteredMessage(hook));
+      storePluginHook(records, hook, handler);
+    },
+    async recheck(hook) {
+      assertLive();
+      requestRecheck(hook);
+    },
+  };
+  return { records, api };
+}
+
 export const ENVIRONMENT_PROVIDER_ID_PATTERN = /^[a-z0-9][a-z0-9-]{1,63}$/;
 export const ENVIRONMENT_PROVIDER_DISPLAY_NAME_MAX_CHARS = 80;
 export const ENVIRONMENT_PROVIDER_DESCRIPTION_MAX_CHARS = 200;
@@ -2953,6 +2987,8 @@ export interface NormalizedPluginMachineProvider {
   description: string;
   icon: string;
   ephemeral: boolean;
+  /** `null` when the provider's machines can reach every server route kind. */
+  reachableServerRouteKinds: ServerAccessRouteKind[] | null;
   inputs: StandardSchemaV1 | null;
   inputsJsonSchema: JsonValue | null;
   availability: NonNullable<
@@ -2982,6 +3018,15 @@ export function validatePluginMachineProviderDeclaration(
   const icon = z.string().trim().min(1).parse(declaration.icon);
   assertProviderIconShape("machine provider", id, icon);
   const ephemeral = z.boolean().default(false).parse(declaration.ephemeral);
+  const reachableServerRouteKinds =
+    declaration.reachableServerRouteKinds === undefined
+      ? null
+      : z
+          .array(
+            z.enum(["local-network", "private-overlay", "relay", "custom"]),
+          )
+          .min(1)
+          .parse([...declaration.reachableServerRouteKinds]);
   const inputs = normalizeProviderInputs(
     "machine provider",
     id,
@@ -3022,6 +3067,7 @@ export function validatePluginMachineProviderDeclaration(
     description,
     icon,
     ephemeral,
+    reachableServerRouteKinds,
     inputs: inputs === null ? null : inputs.schema,
     inputsJsonSchema: inputs === null ? null : inputs.jsonSchema,
     availability: declaration.availability ?? null,
@@ -3047,8 +3093,7 @@ export function validateServerAccessProviderDeclaration(
   if (
     typeof declaration.id !== "string" ||
     !/^[a-z][a-z0-9-]*$/u.test(declaration.id) ||
-    declaration.id === "direct" ||
-    declaration.id === "local-network"
+    declaration.id === "direct"
   )
     throw new Error("Invalid or reserved server access provider id");
   if (
@@ -3317,6 +3362,28 @@ export function normalizeRealtimePayload(
     );
   }
   return JSON.parse(json);
+}
+
+export function createBackgroundRegistrar(
+  assertLive: () => void,
+  services: ReturnType<typeof validateBackgroundServiceRegistration>[],
+  schedules: ReturnType<typeof validateScheduleRegistration>[],
+  parseCron: (expression: string) => void,
+): PluginBackground {
+  return {
+    service(name, service) {
+      assertLive();
+      services.push(
+        validateBackgroundServiceRegistration(name, service, services),
+      );
+    },
+    schedule(name, cron, fn) {
+      assertLive();
+      schedules.push(
+        validateScheduleRegistration(name, cron, fn, schedules, parseCron),
+      );
+    },
+  };
 }
 
 export function validateBackgroundServiceRegistration(
@@ -3704,6 +3771,83 @@ export function normalizeInteractionRequest(
   };
 }
 
+type AgentRegistrations = import("@get-bb/plugin-sdk").PluginAgents;
+type EnvRegistrations = import("@get-bb/plugin-sdk").PluginProviders;
+
+export function createContributionRegistry(assertLive: () => void) {
+  const records: import("../decision-events.js").Contributions = {
+    agentConfigurationProvider: null,
+    instructionProvider: null,
+    mcpServersProvider: null,
+    providerEnvResolvers: new Map(),
+    providerEnvHealthResolvers: new Map(),
+  };
+  const agents: Pick<
+    AgentRegistrations,
+    "configure" | "contributeInstructions" | "experimental_contributeMcpServers"
+  > = {
+    configure(provider) {
+      assertLive();
+      if (records.agentConfigurationProvider !== null) {
+        throw new Error("agent configuration is already registered");
+      }
+      if (typeof provider !== "function") {
+        throw new Error(
+          "configure requires a provider function (context) => ({ tools, skills, instructions? })",
+        );
+      }
+      records.agentConfigurationProvider = provider;
+    },
+    contributeInstructions(provider) {
+      assertLive();
+      if (records.instructionProvider !== null) {
+        throw new Error("agent instructions are already registered");
+      }
+      if (typeof provider !== "function") {
+        throw new Error(
+          "contributeInstructions requires a provider function (ctx) => string | null",
+        );
+      }
+      records.instructionProvider = provider;
+    },
+    experimental_contributeMcpServers(provider) {
+      assertLive();
+      if (records.mcpServersProvider !== null) {
+        throw new Error("agent MCP servers are already registered");
+      }
+      if (typeof provider !== "function") {
+        throw new Error(
+          "experimental_contributeMcpServers requires a provider function (context) => servers | null",
+        );
+      }
+      records.mcpServersProvider = provider;
+    },
+  };
+  const providers: Omit<EnvRegistrations, "register"> = {
+    experimental_contributeEnv(providerId, resolve) {
+      assertLive();
+      validateProviderEnvContribution(
+        "provider environment contribution",
+        providerId,
+        resolve,
+        records.providerEnvResolvers,
+      );
+      records.providerEnvResolvers.set(providerId, resolve);
+    },
+    experimental_contributeEnvHealth(providerId, resolve) {
+      assertLive();
+      validateProviderEnvContribution(
+        "provider environment health contribution",
+        providerId,
+        resolve,
+        records.providerEnvHealthResolvers,
+      );
+      records.providerEnvHealthResolvers.set(providerId, resolve);
+    },
+  };
+  return { records, agents, providers };
+}
+
 export function validateProviderEnvContribution(
   label:
     | "provider environment contribution"
@@ -3727,43 +3871,41 @@ function normalizePluginAgentToolParameters(args: {
   index: number;
   value: unknown;
 }): Record<string, unknown> {
-  const { index, value } = args;
+  return normalizeToolParametersSchema(
+    `configure() output.tools[${args.index}].parameters`,
+    args.value,
+  );
+}
+
+function normalizeToolParametersSchema(
+  label: string,
+  value: unknown,
+): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    throw new Error(
-      `configure() output.tools[${index}].parameters must be a JSON-schema object`,
-    );
+    throw new Error(`${label} must be a JSON-schema object`);
   }
   let serialized: string;
   try {
     serialized = JSON.stringify(value);
   } catch {
-    throw new Error(
-      `configure() output.tools[${index}].parameters is not JSON-serializable`,
-    );
+    throw new Error(`${label} is not JSON-serializable`);
   }
   if (serialized === undefined) {
-    throw new Error(
-      `configure() output.tools[${index}].parameters is not JSON-serializable`,
-    );
+    throw new Error(`${label} is not JSON-serializable`);
   }
   if (
     Buffer.byteLength(serialized, "utf8") >
     PLUGIN_AGENT_TOOL_PARAMETERS_MAX_BYTES
   ) {
     throw new Error(
-      `configure() output.tools[${index}].parameters exceeds the ${PLUGIN_AGENT_TOOL_PARAMETERS_MAX_BYTES}-byte limit`,
+      `${label} exceeds the ${PLUGIN_AGENT_TOOL_PARAMETERS_MAX_BYTES}-byte limit`,
     );
   }
   const parameters = JSON.parse(serialized) as Record<string, unknown>;
   if (parameters.type !== "object") {
-    throw new Error(
-      `configure() output.tools[${index}].parameters must have root type "object"`,
-    );
+    throw new Error(`${label} must have root type "object"`);
   }
-  assertNoRecursiveJsonSchemaReferences(
-    parameters,
-    `configure() output.tools[${index}].parameters`,
-  );
+  assertNoRecursiveJsonSchemaReferences(parameters, label);
   return parameters;
 }
 
@@ -4113,31 +4255,251 @@ export function normalizePluginMcpServers(args: {
   return servers;
 }
 
-function normalizeRpcIssuePath(
-  path: StandardSchemaV1Issue["path"],
-): Array<string | number> | undefined {
-  if (path === undefined) return undefined;
-  const segments = Array.isArray(path) ? path : [path];
-  const normalized = segments.map((segment) => {
-    const key =
-      typeof segment === "object" && segment !== null
-        ? Reflect.get(segment, "key")
-        : segment;
-    return typeof key === "number" ? key : String(key);
-  });
-  return normalized.length > 0 ? normalized : undefined;
+export const PLUGIN_AGENT_TOOL_SOURCE_MAX_TOOLS = 128;
+const PLUGIN_AGENT_SOURCE_TOOL_NAME_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/u;
+const PLUGIN_AGENT_SOURCE_TOOL_DESCRIPTION_MAX_CHARS = 4096;
+export const PLUGIN_AGENT_TOOL_SOURCE_MAX_NAMESPACES = 128;
+export const PLUGIN_AGENT_SOURCE_NAMESPACE_DESCRIPTION_MAX_CHARS = 120;
+
+/** A plugin's tool source after registration checks. */
+export interface NormalizedPluginToolSource {
+  list(context: PluginAgentConfigurationContext): unknown;
+  execute: (
+    name: string,
+    params: unknown,
+    ctx: PluginAgentToolContext,
+  ) => PluginAgentToolResult | Promise<PluginAgentToolResult>;
+  presentation: PluginRowPresentation | null;
 }
 
-function normalizeRpcIssues(
-  issues: readonly StandardSchemaV1Issue[],
-): PluginRpcValidationIssue[] {
-  return issues.map((issue) => {
-    const path = normalizeRpcIssuePath(issue.path);
-    return {
-      message: issue.message,
-      ...(path !== undefined ? { path } : {}),
-    };
-  });
+/** Validate `bb.agents.experimental_registerToolSource`'s argument. */
+export function normalizePluginToolSourceRegistration(args: {
+  pluginId: string;
+  declaredIconNames: ReadonlySet<string>;
+  source: unknown;
+}): NormalizedPluginToolSource {
+  const { source } = args;
+  if (typeof source !== "object" || source === null) {
+    throw new Error(
+      "experimental_registerToolSource requires { list(context), execute(name, params, ctx) }",
+    );
+  }
+  const list: unknown = Reflect.get(source, "list");
+  const execute: unknown = Reflect.get(source, "execute");
+  if (typeof list !== "function" || typeof execute !== "function") {
+    throw new Error(
+      "experimental_registerToolSource requires { list(context), execute(name, params, ctx) }",
+    );
+  }
+  const presentation = parsePluginRowPresentation(
+    "tool source",
+    Reflect.get(source, "presentation"),
+  );
+  if (presentation?.icon !== undefined) {
+    const problem = undeclaredIconProblem(
+      args.pluginId,
+      args.declaredIconNames,
+      presentation.icon.glyph,
+    );
+    if (problem !== null) {
+      throw new Error(`tool source presentation.icon ${problem}`);
+    }
+  }
+  return {
+    list: (context) => Reflect.apply(list, source, [context]),
+    execute: (name, params, ctx) =>
+      Reflect.apply(execute, source, [name, params, ctx]),
+    presentation,
+  };
+}
+
+/** One tool a source listed, after validation. */
+export interface NormalizedPluginSourceTool {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  namespace: string | null;
+}
+
+/** One namespace a source listed, after validation. */
+export interface NormalizedPluginSourceToolNamespace {
+  name: string;
+  description: string;
+}
+
+export const PLUGIN_AGENT_SOURCE_RESERVED_NAMESPACES: readonly string[] = [
+  "plugins",
+];
+
+function normalizePluginSourceToolNamespace(
+  label: string,
+  entry: unknown,
+): NormalizedPluginSourceToolNamespace {
+  if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+    throw new Error(`${label} must be an object`);
+  }
+  const name: unknown = Reflect.get(entry, "name");
+  const description: unknown = Reflect.get(entry, "description");
+  if (
+    typeof name !== "string" ||
+    !PLUGIN_AGENT_SOURCE_TOOL_NAME_PATTERN.test(name)
+  ) {
+    throw new Error(
+      `${label}.name must be 1 to 64 characters of [a-zA-Z0-9_-]`,
+    );
+  }
+  if (PLUGIN_AGENT_SOURCE_RESERVED_NAMESPACES.includes(name)) {
+    throw new Error(`${label}.name "${name}" is bb's own namespace`);
+  }
+  if (typeof description !== "string") {
+    throw new Error(`${label}.description must be a string`);
+  }
+  const line = description.replace(/\s+/gu, " ").trim();
+  return {
+    name,
+    description:
+      line.length <= PLUGIN_AGENT_SOURCE_NAMESPACE_DESCRIPTION_MAX_CHARS
+        ? line
+        : `${line.slice(0, PLUGIN_AGENT_SOURCE_NAMESPACE_DESCRIPTION_MAX_CHARS - 1).trimEnd()}…`,
+  };
+}
+
+function normalizePluginSourceTool(
+  label: string,
+  entry: unknown,
+  namespaces: ReadonlySet<string>,
+): NormalizedPluginSourceTool {
+  if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+    throw new Error(`${label} must be an object`);
+  }
+  const name: unknown = Reflect.get(entry, "name");
+  const description: unknown = Reflect.get(entry, "description");
+  const namespace: unknown = Reflect.get(entry, "namespace");
+  if (
+    typeof name !== "string" ||
+    !PLUGIN_AGENT_SOURCE_TOOL_NAME_PATTERN.test(name)
+  ) {
+    throw new Error(
+      `${label}.name must be 1 to 64 characters of [a-zA-Z0-9_-]`,
+    );
+  }
+  if (RESERVED_AGENT_TOOL_NAMES.includes(name)) {
+    throw new Error(`${label}.name "${name}" is a built-in bb tool`);
+  }
+  if (
+    typeof description !== "string" ||
+    description.trim().length === 0 ||
+    description.length > PLUGIN_AGENT_SOURCE_TOOL_DESCRIPTION_MAX_CHARS
+  ) {
+    throw new Error(
+      `${label}.description must be 1 to ${PLUGIN_AGENT_SOURCE_TOOL_DESCRIPTION_MAX_CHARS} characters`,
+    );
+  }
+  if (
+    namespace !== undefined &&
+    (typeof namespace !== "string" || !namespaces.has(namespace))
+  ) {
+    throw new Error(
+      `${label}.namespace must be the name of one of the listed namespaces`,
+    );
+  }
+  const inputSchema = normalizeToolParametersSchema(
+    `${label}.inputSchema`,
+    Reflect.get(entry, "inputSchema"),
+  );
+  return {
+    name,
+    description,
+    inputSchema,
+    namespace: namespace ?? null,
+  };
+}
+
+function compareSourceKeys(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+/**
+ * Validate what a tool source's `list` returned. A result that is not
+ * `{ tools, namespaces? }` (or null) or has too many entries throws, so it
+ * contributes nothing; an entry that breaks a rule or repeats a name is left
+ * out and reported in `problems`. Namespaces come sorted by name and tools
+ * by namespace, then name.
+ */
+export function normalizePluginSourceTools(value: unknown): {
+  tools: NormalizedPluginSourceTool[];
+  namespaces: NormalizedPluginSourceToolNamespace[];
+  problems: string[];
+} {
+  if (value === null) return { tools: [], namespaces: [], problems: [] };
+  const listedTools: unknown =
+    typeof value === "object" && !Array.isArray(value)
+      ? Reflect.get(value, "tools")
+      : undefined;
+  const listedNamespaces: unknown =
+    typeof value === "object" && !Array.isArray(value)
+      ? (Reflect.get(value, "namespaces") ?? [])
+      : undefined;
+  if (!Array.isArray(listedTools) || !Array.isArray(listedNamespaces)) {
+    throw new Error(
+      "tool source list() must return { tools: [{ name, description, inputSchema, namespace? }], namespaces?: [{ name, description }] } or null",
+    );
+  }
+  if (listedTools.length > PLUGIN_AGENT_TOOL_SOURCE_MAX_TOOLS) {
+    throw new Error(
+      `tool source list() output exceeds the ${PLUGIN_AGENT_TOOL_SOURCE_MAX_TOOLS}-tool limit`,
+    );
+  }
+  if (listedNamespaces.length > PLUGIN_AGENT_TOOL_SOURCE_MAX_NAMESPACES) {
+    throw new Error(
+      `tool source list() output exceeds the ${PLUGIN_AGENT_TOOL_SOURCE_MAX_NAMESPACES}-namespace limit`,
+    );
+  }
+  const problems: string[] = [];
+  const namespaces: NormalizedPluginSourceToolNamespace[] = [];
+  const namespaceNames = new Set<string>();
+  for (let index = 0; index < listedNamespaces.length; index += 1) {
+    const label = `tool source list() output.namespaces[${index}]`;
+    try {
+      const namespace = normalizePluginSourceToolNamespace(
+        label,
+        listedNamespaces[index],
+      );
+      if (namespaceNames.has(namespace.name)) {
+        throw new Error(`${label}.name "${namespace.name}" is listed twice`);
+      }
+      namespaceNames.add(namespace.name);
+      namespaces.push(namespace);
+    } catch (error) {
+      problems.push(error instanceof Error ? error.message : String(error));
+    }
+  }
+  const tools: NormalizedPluginSourceTool[] = [];
+  const names = new Set<string>();
+  for (let index = 0; index < listedTools.length; index += 1) {
+    const label = `tool source list() output.tools[${index}]`;
+    try {
+      const tool = normalizePluginSourceTool(
+        label,
+        listedTools[index],
+        namespaceNames,
+      );
+      if (names.has(tool.name)) {
+        throw new Error(`${label}.name "${tool.name}" is listed twice`);
+      }
+      names.add(tool.name);
+      tools.push(tool);
+    } catch (error) {
+      problems.push(error instanceof Error ? error.message : String(error));
+    }
+  }
+  namespaces.sort((left, right) => compareSourceKeys(left.name, right.name));
+  tools.sort(
+    (left, right) =>
+      compareSourceKeys(left.namespace ?? "", right.namespace ?? "") ||
+      compareSourceKeys(left.name, right.name),
+  );
+  return { tools, namespaces, problems };
 }
 
 const rpcRefusalSchema = z.object({
@@ -4164,32 +4526,7 @@ export function readPluginRpcRefusal(error: unknown): PluginRpcError | null {
   return parsed.success ? parsed.data : null;
 }
 
-export async function validateRpcValue(
-  schema: StandardSchemaV1,
-  value: unknown,
-  phase: "input" | "output",
-  fail: (error: PluginRpcError) => never,
-): Promise<unknown> {
-  let result: StandardSchemaV1Result<unknown>;
-  try {
-    result = await schema["~standard"].validate(value);
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    return fail({
-      code: phase === "input" ? "invalid_input" : "invalid_output",
-      message: `rpc ${phase} validator failed: ${detail}`,
-      issues: [{ message: detail }],
-    });
-  }
-  if (result.issues !== undefined) {
-    return fail({
-      code: phase === "input" ? "invalid_input" : "invalid_output",
-      message: `rpc ${phase} validation failed`,
-      issues: normalizeRpcIssues(result.issues),
-    });
-  }
-  return result.value;
-}
+export { describeRpcError, validateRpcValue } from "./rpc-validation.js";
 
 export function normalizeRpcJsonResult(
   value: unknown,
@@ -4258,4 +4595,41 @@ export function normalizeRpcJsonResult(
   }
 
   return visit(value);
+}
+
+const serverCapabilities = new Set<string>([
+  "@bb/realtime",
+  "@bb/environmentProviders",
+  "@bb/machineProviders",
+  "@bb/http",
+  "@bb/server",
+  "@bb/machineEnvironment",
+  "@bb/aiServices",
+  "@bb/platform",
+  "@bb/systemSettings",
+  preferences,
+  system,
+  terminals,
+  files,
+  "@bb/mentions",
+  "@bb/interactions",
+  "@bb/sidebar",
+  "@bb/dialogs",
+  workspace,
+  providers,
+  agents,
+  projects,
+  environments,
+  hosts,
+  threads,
+  ...Object.keys(decisionEvents).map((name) => "@bb/" + name),
+  background,
+  cli,
+  legacy,
+  logger,
+  storage,
+  settings,
+]);
+export function isServerCapability(key: string) {
+  return serverCapabilities.has(key);
 }

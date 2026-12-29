@@ -1,15 +1,10 @@
+import type { Client, Server, Storage, Threads } from "@get-bb/plugin";
+import type { ServerContext } from "@get-bb/plugin/server";
 import { randomUUID } from "node:crypto";
-import type {
-  BbPluginApi,
-  ExperimentalPluginRpcCaller,
-  PluginThreadEventPayloads,
-} from "@get-bb/plugin-sdk";
 import { EnvHttpProxyAgent, fetch as undiciFetch } from "undici";
 import type { Dispatcher } from "undici";
 import { z } from "zod";
 import {
-  CLIENT_NOTIFICATION_CHANNEL,
-  CLIENT_NOTIFICATION_DISMISS_CHANNEL,
   deliveryChannelSchema,
   NOTIFICATION_BODY_MAX_LENGTH,
   NOTIFICATION_TITLE_MAX_LENGTH,
@@ -28,9 +23,11 @@ import {
 import type { Presence } from "./presence.js";
 import type { PushSubscriptionStore } from "./subscriptions.js";
 
-type ThreadResponse = PluginThreadEventPayloads["thread.idle"]["thread"];
-type PendingInteraction =
-  PluginThreadEventPayloads["interaction.pending"]["interaction"];
+type ThreadsClient = Client<typeof Threads>;
+type ThreadResponse = Awaited<ReturnType<ThreadsClient["get"]>>;
+type PendingInteraction = Awaited<
+  ReturnType<ThreadsClient["interactions"]["list"]>
+>[number];
 
 const EXPO_PUSH_BATCH_SIZE = 100;
 const DEFAULT_COALESCE_MS = 2_000;
@@ -184,6 +181,7 @@ export type PushSenderFetch = (
     headers: Record<string, string>;
     body: string;
     dispatcher: Dispatcher;
+    signal?: AbortSignal;
   },
 ) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>;
 
@@ -210,20 +208,25 @@ interface PendingExpoReceipt {
 }
 
 export interface PushSender {
-  checkExpoReceipts(): Promise<void>;
+  checkExpoReceipts(signal: AbortSignal): Promise<void>;
   getLastOutcome(): LastSendOutcome;
-  onInteractionPending(
-    payload: PluginThreadEventPayloads["interaction.pending"],
-  ): void;
-  onThreadFailed(payload: PluginThreadEventPayloads["thread.failed"]): void;
-  onThreadIdle(payload: PluginThreadEventPayloads["thread.idle"]): void;
-  onThreadRead(
-    payload: PluginThreadEventPayloads["experimental_thread.read"],
-  ): void;
+  onInteractionPending(payload: {
+    thread: ThreadResponse;
+    interaction: PendingInteraction;
+  }): void;
+  onThreadFailed(payload: {
+    thread: ThreadResponse;
+    error: string | null;
+  }): void;
+  onThreadIdle(payload: {
+    thread: ThreadResponse;
+    lastAssistantText: string | null;
+  }): void;
+  onThreadRead(payload: { thread: ThreadResponse }): void;
   receive(id: string): void;
   send(
     input: SendNotificationInput,
-    caller: ExperimentalPluginRpcCaller,
+    caller: string,
   ): Promise<DeliveryChannel[]>;
   settle(): Promise<void>;
   start(): Promise<void>;
@@ -231,7 +234,12 @@ export interface PushSender {
 }
 
 export interface CreatePushSenderArgs {
-  bb: BbPluginApi;
+  notify(message: ClientNotification): Promise<void>;
+  dismiss(message: ClientNotificationDismissal): Promise<void>;
+  threads: ThreadsClient;
+  storage: Client<typeof Storage>;
+  logger: ServerContext["log"];
+  server: Client<typeof Server>;
   subscriptions: PushSubscriptionStore;
   getExpoPushUrl(): Promise<string>;
   getNotificationLevel(thread: {
@@ -317,8 +325,8 @@ function needsAttention(thread: ThreadResponse, eventAt: number): boolean {
   );
 }
 
-function describeCaller(caller: ExperimentalPluginRpcCaller): string {
-  return caller.kind === "plugin" ? `plugin ${caller.pluginId}` : "a client";
+function describeCaller(caller: string): string {
+  return caller === "bb" ? "a client" : `plugin ${caller}`;
 }
 
 function chunks<T>(items: readonly T[], size: number): T[][] {
@@ -370,7 +378,9 @@ function splitBatchByExperience(
 
 export function createPushSender(args: CreatePushSenderArgs): PushSender {
   const {
-    bb,
+    storage,
+    logger,
+    server,
     subscriptions,
     coalesceMs = DEFAULT_COALESCE_MS,
     handoffMs = DEFAULT_HANDOFF_MS,
@@ -392,12 +402,12 @@ export function createPushSender(args: CreatePushSenderArgs): PushSender {
 
   async function setLastOutcome(outcome: LastSendOutcome): Promise<void> {
     lastOutcome = outcome;
-    await bb.storage.kv.set(LAST_OUTCOME_KEY, outcome);
+    await storage.kv.set(LAST_OUTCOME_KEY, outcome);
   }
 
   function track(work: Promise<void>, description: string): void {
     const tracked = work.catch((error: unknown) => {
-      bb.log.error(
+      logger.error(
         `${description} failed: ${error instanceof Error ? error.message : String(error)}`,
       );
     });
@@ -456,9 +466,7 @@ export function createPushSender(args: CreatePushSenderArgs): PushSender {
     if (kinds.size === 0) return null;
     let interaction: PendingInteraction | null = null;
     if (kinds.has("pending-interaction")) {
-      const interactions = await bb.sdk.threads.interactions.list({
-        threadId: thread.id,
-      });
+      const interactions = await args.threads.interactions.list(thread.id);
       interaction =
         interactions.find((candidate) => candidate.status === "pending") ??
         null;
@@ -485,7 +493,7 @@ export function createPushSender(args: CreatePushSenderArgs): PushSender {
     threadId: string,
   ): Promise<string | null> {
     try {
-      return threadDisplayTitle(await bb.sdk.threads.get({ threadId }));
+      return threadDisplayTitle(await args.threads.get(threadId));
     } catch {
       return null;
     }
@@ -497,7 +505,7 @@ export function createPushSender(args: CreatePushSenderArgs): PushSender {
   ): Promise<void> {
     let thread: ThreadResponse;
     try {
-      thread = await bb.sdk.threads.get({ threadId });
+      thread = await args.threads.get(threadId);
     } catch {
       return;
     }
@@ -619,7 +627,7 @@ export function createPushSender(args: CreatePushSenderArgs): PushSender {
     threadId: string,
     eventAt: number,
   ): Promise<ThreadResponse | null> {
-    const thread = await bb.sdk.threads.get({ threadId }).catch(() => null);
+    const thread = await args.threads.get(threadId).catch(() => null);
     return thread !== null &&
       isLive(thread) &&
       (thread.lastReadAt ?? 0) < eventAt
@@ -686,7 +694,7 @@ export function createPushSender(args: CreatePushSenderArgs): PushSender {
         channel !== "mobile",
     );
     if (channels.length > 0) {
-      bb.realtime.publish(CLIENT_NOTIFICATION_CHANNEL, {
+      await args.notify({
         ...notification.message,
         channels,
       } satisfies ClientNotification);
@@ -698,13 +706,13 @@ export function createPushSender(args: CreatePushSenderArgs): PushSender {
       notification.thread !== null &&
       (channels.length > 0 || rows.length > 0)
     ) {
-      await bb.storage.kv.set(
+      await storage.kv.set(
         `${DELIVERED_THREAD_KEY_PREFIX}${notification.thread.id}`,
         true,
       );
     }
     if (rows.length === 0) return channels;
-    const serverUrl = bb.server.experimental_appUrl;
+    const serverUrl = server.appUrl;
     const data = {
       kind: notification.kind,
       ...(notification.thread === null
@@ -744,13 +752,13 @@ export function createPushSender(args: CreatePushSenderArgs): PushSender {
 
   async function dismissThread(threadId: string): Promise<void> {
     const key = `${DELIVERED_THREAD_KEY_PREFIX}${threadId}`;
-    if ((await bb.storage.kv.get<unknown>(key)) === undefined) return;
-    await bb.storage.kv.delete(key);
-    bb.realtime.publish(CLIENT_NOTIFICATION_DISMISS_CHANNEL, {
+    if ((await storage.kv.get<unknown>(key)) === undefined) return;
+    await storage.kv.delete(key);
+    await args.dismiss({
       threadId,
     } satisfies ClientNotificationDismissal);
     const rows = await subscriptions.list();
-    const serverUrl = bb.server.experimental_appUrl;
+    const serverUrl = server.appUrl;
     const deliveries: Delivery[] = rows.map((subscription) => ({
       subscription,
       message: {
@@ -772,7 +780,7 @@ export function createPushSender(args: CreatePushSenderArgs): PushSender {
 
   async function send(
     input: SendNotificationInput,
-    caller: ExperimentalPluginRpcCaller,
+    caller: string,
   ): Promise<DeliveryChannel[]> {
     if (!running) {
       throw new SendNotificationError(
@@ -783,7 +791,7 @@ export function createPushSender(args: CreatePushSenderArgs): PushSender {
     let thread: OutgoingNotification["thread"] = null;
     if (input.threadId !== undefined) {
       const threadId = input.threadId;
-      const found = await bb.sdk.threads.get({ threadId }).catch(() => null);
+      const found = await args.threads.get(threadId).catch(() => null);
       if (found === null || found.deletedAt !== null) {
         throw new SendNotificationError(
           "thread_not_found",
@@ -810,7 +818,7 @@ export function createPushSender(args: CreatePushSenderArgs): PushSender {
     inFlight.add(tracked);
     void tracked.finally(() => inFlight.delete(tracked));
     const channels = await delivery;
-    bb.log.info(
+    logger.info(
       `Sent a notification from ${describeCaller(caller)} to ${channels.length === 0 ? "no channel" : channels.join(", ")}`,
     );
     return channels;
@@ -820,7 +828,7 @@ export function createPushSender(args: CreatePushSenderArgs): PushSender {
     const warningAt = now();
     if (warningAt - lastNetworkWarningAt < NETWORK_WARNING_INTERVAL_MS) return;
     lastNetworkWarningAt = warningAt;
-    bb.log.warn(message);
+    logger.warn(message);
   }
 
   async function sendBatch(batch: readonly Delivery[]): Promise<BatchResult> {
@@ -858,7 +866,7 @@ export function createPushSender(args: CreatePushSenderArgs): PushSender {
       })(),
     );
     if (!parsed.success) {
-      bb.log.warn(
+      logger.warn(
         `Expo push response was not understood for ${batch.length} subscription rows with status ${status}`,
       );
       return { sentCount: 0, failure: "relay returned an invalid response" };
@@ -887,13 +895,13 @@ export function createPushSender(args: CreatePushSenderArgs): PushSender {
         return { sentCount, failure };
       }
       const codes = parsed.data.errors.map((error) => error.code ?? "unknown");
-      bb.log.warn(
+      logger.warn(
         `Expo push request was rejected with codes ${codes.join(", ")}`,
       );
       return { sentCount: 0, failure: "relay rejected the request" };
     }
     if (parsed.data.data === undefined) {
-      bb.log.warn(
+      logger.warn(
         `Expo push response returned no tickets with status ${status}`,
       );
       return { sentCount: 0, failure: "relay returned no tickets" };
@@ -907,7 +915,7 @@ export function createPushSender(args: CreatePushSenderArgs): PushSender {
       if (ticket.status === "ok") {
         sentCount += 1;
         if (ticket.id !== undefined) {
-          await bb.storage.kv.set(`${EXPO_RECEIPT_KEY_PREFIX}${ticket.id}`, {
+          await storage.kv.set(`${EXPO_RECEIPT_KEY_PREFIX}${ticket.id}`, {
             subscriptionId: delivery.subscription.id,
             sentAt,
           });
@@ -918,13 +926,13 @@ export function createPushSender(args: CreatePushSenderArgs): PushSender {
       if (errorCode === "DeviceNotRegistered") {
         experienceIdsByToken.delete(delivery.subscription.expoPushToken);
         await subscriptions.remove(delivery.subscription.id);
-        bb.log.info(
+        logger.info(
           `Removed push subscription row ${delivery.subscription.id}: device is not registered`,
         );
         continue;
       }
       ticketFailure = true;
-      bb.log.warn(
+      logger.warn(
         `Expo push ticket reported ${errorCode} for subscription row ${delivery.subscription.id}`,
       );
     }
@@ -937,15 +945,15 @@ export function createPushSender(args: CreatePushSenderArgs): PushSender {
   async function dueExpoReceipts(): Promise<PendingExpoReceipt[]> {
     const checkedAt = now();
     const due: PendingExpoReceipt[] = [];
-    for (const key of await bb.storage.kv.list(EXPO_RECEIPT_KEY_PREFIX)) {
+    for (const key of await storage.kv.list(EXPO_RECEIPT_KEY_PREFIX)) {
       const parsed = pendingExpoReceiptSchema.safeParse(
-        await bb.storage.kv.get<unknown>(key),
+        await storage.kv.get<unknown>(key),
       );
       if (
         !parsed.success ||
         checkedAt - parsed.data.sentAt >= EXPO_RECEIPT_RETENTION_MS
       ) {
-        await bb.storage.kv.delete(key);
+        await storage.kv.delete(key);
         continue;
       }
       if (checkedAt - parsed.data.sentAt < EXPO_RECEIPT_DELAY_MS) continue;
@@ -957,7 +965,7 @@ export function createPushSender(args: CreatePushSenderArgs): PushSender {
     return due;
   }
 
-  async function sweepExpoReceipts(): Promise<void> {
+  async function sweepExpoReceipts(signal: AbortSignal): Promise<void> {
     if (!running) return;
     const due = await dueExpoReceipts();
     if (due.length === 0) return;
@@ -966,11 +974,13 @@ export function createPushSender(args: CreatePushSenderArgs): PushSender {
       await args.getExpoPushUrl(),
     ).toString();
     for (const batch of chunks(due, EXPO_RECEIPT_BATCH_SIZE)) {
+      if (signal.aborted) return;
       const activeDispatcher = running ? dispatcher : null;
       if (activeDispatcher === null) return;
       let responseText: string;
       try {
         const response = await fetchImpl(receiptsUrl, {
+          signal,
           method: "POST",
           headers: {
             accept: "application/json",
@@ -983,6 +993,7 @@ export function createPushSender(args: CreatePushSenderArgs): PushSender {
         });
         responseText = await response.text();
       } catch {
+        if (signal.aborted) return;
         warnNetworkFailure(
           `Expo push receipt request failed for ${due.length} tickets`,
         );
@@ -998,12 +1009,13 @@ export function createPushSender(args: CreatePushSenderArgs): PushSender {
         })(),
       );
       if (!parsed.success) {
-        bb.log.warn(
+        logger.warn(
           `Expo push receipt response was not understood for ${batch.length} tickets`,
         );
         continue;
       }
       for (const pending of batch) {
+        if (signal.aborted) return;
         const receipt = parsed.data.data[pending.ticketId];
         if (receipt === undefined) continue;
         if (receipt.status === "error") {
@@ -1015,17 +1027,17 @@ export function createPushSender(args: CreatePushSenderArgs): PushSender {
             if (subscription !== undefined) {
               experienceIdsByToken.delete(subscription.expoPushToken);
               await subscriptions.remove(subscription.id);
-              bb.log.info(
+              logger.info(
                 `Removed push subscription row ${subscription.id}: device is not registered`,
               );
             }
           } else {
-            bb.log.warn(
+            logger.warn(
               `Expo push receipt reported ${errorCode} for subscription row ${pending.subscriptionId}`,
             );
           }
         }
-        await bb.storage.kv.delete(
+        await storage.kv.delete(
           `${EXPO_RECEIPT_KEY_PREFIX}${pending.ticketId}`,
         );
       }
@@ -1039,8 +1051,8 @@ export function createPushSender(args: CreatePushSenderArgs): PushSender {
   }
 
   return {
-    checkExpoReceipts() {
-      const check = sweepExpoReceipts();
+    checkExpoReceipts(signal) {
+      const check = sweepExpoReceipts(signal);
       const tracked = check.then(
         () => undefined,
         () => undefined,
@@ -1080,7 +1092,7 @@ export function createPushSender(args: CreatePushSenderArgs): PushSender {
     async start() {
       if (running) return;
       const stored = lastSendOutcomeSchema.safeParse(
-        await bb.storage.kv.get<unknown>(LAST_OUTCOME_KEY),
+        await storage.kv.get<unknown>(LAST_OUTCOME_KEY),
       );
       if (stored.success) lastOutcome = stored.data;
       dispatcher = new EnvHttpProxyAgent();

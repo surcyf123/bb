@@ -1,9 +1,14 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import { cp, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setExperiments } from "@bb/db";
+import { CORE_PLUGIN_DIRECTORIES } from "@bb/domain";
 import { serve } from "@hono/node-server";
+import { beforeAll } from "vitest";
 import { registerHostRpcResponder } from "./host-rpc.js";
 import { seedHostSession } from "./seed.js";
 import { storedRows, type StoredRow } from "./server-placed.js";
@@ -83,10 +88,57 @@ export function turnOnBbHarness(harness: Pick<TestAppHarness, "db">): void {
   setExperiments(harness.db, { bbHarness: true });
 }
 
-export function installBbHarnessPlugin(
-  harness: Pick<TestAppHarness, "pluginService">,
+const serverCacheKey = createHash("sha256")
+  .update(BB_HARNESS_PLUGIN_ID)
+  .digest("hex");
+
+let serverBuildTemplate: string;
+let snapshot: Promise<void> | undefined;
+
+beforeAll(async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bb-harness-build-"));
+  serverBuildTemplate = join(dir, "server");
+  snapshot = undefined;
+  return () => rm(dir, { recursive: true, force: true });
+});
+
+export async function installBbHarnessPlugin(
+  harness: Pick<TestAppHarness, "config" | "pluginService">,
 ): ReturnType<TestAppHarness["pluginService"]["install"]> {
-  return harness.pluginService.install("builtin:bb-harness", { kind: "root" });
+  const cache = join(
+    harness.config.dataDir,
+    "plugins",
+    CORE_PLUGIN_DIRECTORIES.runtime,
+    "server",
+    serverCacheKey,
+  );
+  const fresh = !existsSync(cache);
+  if (fresh && snapshot) {
+    await snapshot;
+    await cp(serverBuildTemplate, cache, { recursive: true });
+  }
+
+  const entry = await harness.pluginService.install("builtin:bb-harness", {
+    kind: "root",
+  });
+  if (fresh && !snapshot && entry.status === "running" && existsSync(cache)) {
+    snapshot = cp(cache, serverBuildTemplate, { recursive: true });
+    await snapshot;
+  }
+  return entry;
+}
+
+export async function installAiServices(
+  harness: Pick<TestAppHarness, "pluginService">,
+): Promise<void> {
+  const entry = await harness.pluginService.install("builtin:ai-services", {
+    kind: "root",
+  });
+  if (entry.status !== "running") {
+    throw new Error(
+      `the AI services plugin is ${entry.statusDetail ?? entry.status}`,
+    );
+  }
 }
 
 export async function installBbHarness(
@@ -132,28 +184,42 @@ export interface TestSeam {
   idleAfterMs?: number;
   keepRecentTokens?: number;
   echo?: {
+    tokensPerSecond?: number;
     contextWindow?: number;
     longCacheSeconds?: number;
     answer?: (asked: EchoAsked) => EchoReply | undefined;
   };
 }
 
+export const FAST_ECHO = { echo: { tokensPerSecond: 4_000 } };
+
 export function setSeam(seam: TestSeam): void {
   (globalThis as Record<string, unknown>).__bbHarnessTestSeam = seam;
 }
 
-type HostHandler = (
+export type HostHandler = (
   input: unknown,
   context: unknown,
 ) => unknown | Promise<unknown>;
 
-let hostHandlers: Record<string, HostHandler> = {};
+let machinesMade = 0;
+
+export async function importHostHandlers(): Promise<
+  Record<string, HostHandler>
+> {
+  machinesMade += 1;
+  const entry = (await import(
+    `${join(BB_HARNESS_PLUGIN_ROOT, "host.ts")}?machine=${machinesMade}`
+  )) as { default: { handlers: Record<string, HostHandler> } };
+  return entry.default.handlers;
+}
 
 export async function loadHostHandlers(): Promise<void> {
-  const entry = (await import(join(BB_HARNESS_PLUGIN_ROOT, "host.ts"))) as {
-    default: { handlers: Record<string, HostHandler> };
-  };
-  hostHandlers = entry.default.handlers;
+  await importHostHandlers();
+}
+
+export function hostMethodName(wireMethod: string): string {
+  return wireMethod.replace("svc.bb--harness.machine.", "");
 }
 
 export interface Machine {
@@ -174,7 +240,7 @@ export function connectMachine(
   });
   const running = new Map<string, AbortController>();
   const lifecycle = new AbortController();
-  const handlers = hostHandlers;
+  const handlers = importHostHandlers();
   const dataDir = options.dataDir ?? join(tmpdir(), `bb-machine-${host.id}`);
   const machine: Machine = {
     hostId: host.id,
@@ -221,12 +287,13 @@ export function connectMachine(
       if (command.type !== "plugin.host.call") {
         throw new Error(`Unexpected RPC ${command.type}`);
       }
-      const handler = handlers[command.method];
+      const handler = (await handlers)[command.method];
       if (handler === undefined) {
         throw new Error(`The host entry has no method ${command.method}`);
       }
-      machine.methods.push(command.method);
-      machine.inputs.push({ method: command.method, input: command.input });
+      const method = hostMethodName(command.method);
+      machine.methods.push(method);
+      machine.inputs.push({ method, input: command.input });
       const abort = new AbortController();
       running.set(command.callId, abort);
       try {

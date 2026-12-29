@@ -294,6 +294,8 @@ It lists primary and selected-only models. Use `--selected-model <model-id>` to 
 
 - `bb plugin`
 - `bb plugin search`
+- `bb plugin graph`
+- `bb plugin doctor`
 - `bb plugin list`
 - `bb plugin source`
 - `bb plugin install`
@@ -313,6 +315,9 @@ It lists primary and selected-only models. Use `--selected-model <model-id>` to 
 - `bb plugin rpc list`
 - `bb plugin rpc inspect`
 - `bb plugin rpc call`
+- `bb plugin services`
+- `bb plugin use`
+- `bb plugin call`
 - `bb plugin enable`
 - `bb plugin disable`
 - `bb plugin safe-mode`

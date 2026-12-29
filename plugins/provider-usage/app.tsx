@@ -1,3 +1,13 @@
+import { Shell, type Client } from "@get-bb/plugin";
+import { definePlugin, useService } from "@get-bb/plugin/app";
+import {
+  type SidebarFooterDisclosureProps,
+  lazy,
+  ProviderIcon,
+  useSidebarThreads,
+  usePluginId,
+} from "@get-bb/plugin/experimental-ui";
+import { useBbContext } from "@get-bb/plugin/ui";
 import {
   useCallback,
   useEffect,
@@ -7,15 +17,6 @@ import {
   useSyncExternalStore,
   type KeyboardEvent,
 } from "react";
-import {
-  definePluginApp,
-  experimental_lazy,
-  experimental_ProviderIcon as ProviderIcon,
-  experimental_useSidebarThreads,
-  experimental_usePluginId,
-  type ExperimentalSidebarFooterDisclosureProps,
-  useBbContext,
-} from "@get-bb/plugin-sdk/app";
 import { ActivityMotion } from "@/components/ui/activity-motion";
 import { Icon } from "@/components/ui/icon";
 import { Button } from "@/components/ui/button";
@@ -27,6 +28,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
+import { UsageReports } from "./contract.js";
 import {
   formatUsageReset,
   formatUsdCents,
@@ -40,7 +42,6 @@ import {
 import {
   providerUsageTone,
   selectUsageMachine,
-  usageRpcSuccessSchema,
   type UsageMachine,
   type UsageProvider,
   type UsageSnapshot,
@@ -56,7 +57,7 @@ import {
   usageFeedbackMessages,
 } from "./usage-feedback.js";
 
-const UsageSettings = experimental_lazy(() =>
+const UsageSettings = lazy(() =>
   import("./settings.js").then((module) => ({
     default: module.UsageSettings,
   })),
@@ -67,6 +68,8 @@ export interface UsageStoreSnapshot {
   error: string | null;
   isRefreshing: boolean;
 }
+
+type GetUsage = Client<typeof UsageReports, "app">["getUsage"];
 
 const ALL_PROVIDERS_TAB_ID = "all";
 const CARD_MAX_AGE_MS = 2 * 60_000;
@@ -108,24 +111,15 @@ function getStoreSnapshot(): UsageStoreSnapshot {
   return storeSnapshot;
 }
 
-function rpcErrorMessage(body: unknown): string | null {
-  if (typeof body !== "object" || body === null) return null;
-  const error = Reflect.get(body, "error");
-  if (typeof error === "string") return error;
-  if (typeof error !== "object" || error === null) return null;
-  const message = Reflect.get(error, "message");
-  return typeof message === "string" ? message : null;
-}
-
 function refreshUsage({
-  pluginId,
+  getUsage,
   force,
   machineIds,
   maxAgeMs,
   providerIds,
   signal,
 }: {
-  pluginId: string;
+  getUsage: GetUsage;
   force: boolean;
   machineIds: string[] | null;
   maxAgeMs: number;
@@ -136,29 +130,17 @@ function refreshUsage({
   updateStore({ ...storeSnapshot, error: null, isRefreshing: true });
   queuedRefresh = queuedRefresh.then(async () => {
     try {
-      const response = await fetch(
-        `/api/v1/plugins/${encodeURIComponent(pluginId)}/rpc/getUsage`,
+      const data = await getUsage(
+        { force, machineIds, maxAgeMs, providerIds },
         {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ force, machineIds, maxAgeMs, providerIds }),
           signal:
             signal === undefined
               ? AbortSignal.timeout(60_000)
               : AbortSignal.any([signal, AbortSignal.timeout(60_000)]),
         },
       );
-      if (!response.ok)
-        throw new Error(`Usage request returned HTTP ${response.status}.`);
-      const body: unknown = await response.json();
-      const parsed = usageRpcSuccessSchema.safeParse(body);
-      if (!parsed.success) {
-        throw new Error(
-          rpcErrorMessage(body) ?? "Provider usage could not be loaded.",
-        );
-      }
       updateStore({
-        data: parsed.data.result,
+        data,
         error: null,
         isRefreshing: activeRefreshCount > 1,
       });
@@ -527,14 +509,14 @@ function MachineSelector({
 }
 
 export function ProviderUsageStatusContent({
-  pluginId,
+  getUsage,
   dismiss,
   snapshot,
   threadMachineId,
   refreshEnabled = true,
   machineSelectionStorageKey = null,
-}: ExperimentalSidebarFooterDisclosureProps & {
-  pluginId: string;
+}: SidebarFooterDisclosureProps & {
+  getUsage: GetUsage;
   snapshot: UsageStoreSnapshot;
   threadMachineId: string | null;
   refreshEnabled?: boolean;
@@ -668,7 +650,7 @@ export function ProviderUsageStatusContent({
     const refresh = () => {
       if (document.visibilityState === "hidden") return;
       void refreshUsage({
-        pluginId,
+        getUsage,
         force: false,
         machineIds: [activeMachineId],
         providerIds: refreshProviderKey.split("\n"),
@@ -682,7 +664,7 @@ export function ProviderUsageStatusContent({
       window.clearInterval(timer);
       window.removeEventListener("focus", refresh);
     };
-  }, [activeMachineId, pluginId, refreshProviderKey, refreshEnabled]);
+  }, [activeMachineId, getUsage, refreshProviderKey, refreshEnabled]);
 
   const selectMachine = useCallback(
     (machineId: string) => {
@@ -712,7 +694,7 @@ export function ProviderUsageStatusContent({
 
   const reload = () => {
     void refreshUsage({
-      pluginId,
+      getUsage,
       force: true,
       machineIds: activeMachineId === null ? null : [activeMachineId],
       maxAgeMs: 0,
@@ -940,15 +922,16 @@ export function ProviderUsageStatusContent({
   );
 }
 
-function ProviderUsageStatus(props: ExperimentalSidebarFooterDisclosureProps) {
-  const pluginId = experimental_usePluginId();
+function ProviderUsageStatus(props: SidebarFooterDisclosureProps) {
+  const pluginId = usePluginId();
+  const { getUsage } = useService(UsageReports);
   const snapshot = useSyncExternalStore(
     subscribeStore,
     getStoreSnapshot,
     getStoreSnapshot,
   );
   const { threadId } = useBbContext();
-  const sidebarThreads = experimental_useSidebarThreads();
+  const sidebarThreads = useSidebarThreads();
   const threadMachineId = useMemo(
     () =>
       sidebarThreads.threads.find((thread) => thread.id === threadId)?.host
@@ -958,7 +941,7 @@ function ProviderUsageStatus(props: ExperimentalSidebarFooterDisclosureProps) {
   return (
     <ProviderUsageStatusContent
       {...props}
-      pluginId={pluginId}
+      getUsage={getUsage}
       snapshot={snapshot}
       threadMachineId={threadMachineId}
       machineSelectionStorageKey={`bb.${pluginId}.selected-machine.v1`}
@@ -966,18 +949,22 @@ function ProviderUsageStatus(props: ExperimentalSidebarFooterDisclosureProps) {
   );
 }
 
-export default definePluginApp((app) => {
-  app.slots.settingsSection({ id: "usage", component: UsageSettings });
-  app.experimental_sidebarFooter.register({
-    kind: "disclosure",
-    id: "usage",
-    label: "Provider usage",
-    icon: "ChartColumn",
-    component: ProviderUsageStatus,
-  });
-  app.contentScripts.register({
-    id: "refresh-usage",
-    mount({ pluginId, signal }) {
+export default definePlugin({
+  inject: [Shell, UsageReports],
+  apply(ctx) {
+    const { signal } = ctx;
+    ctx.shell.settingsSection.add({
+      id: "usage",
+      component: UsageSettings,
+    });
+    ctx.shell.sidebarFooter.add({
+      kind: "disclosure",
+      id: "usage",
+      label: "Provider usage",
+      icon: "ChartColumn",
+      component: ProviderUsageStatus,
+    });
+    ctx.effect(() => {
       let timer: number | null = null;
       let hiddenAt = document.visibilityState === "hidden" ? Date.now() : null;
       let blurredAt: number | null = null;
@@ -989,7 +976,7 @@ export default definePluginApp((app) => {
       };
       const reconcile = (maxAgeMs: number, machineIds: string[] | null) => {
         void refreshUsage({
-          pluginId,
+          getUsage: ctx.bbProviderUsageUsage.getUsage,
           force: false,
           machineIds,
           maxAgeMs,
@@ -1043,6 +1030,6 @@ export default definePluginApp((app) => {
         window.removeEventListener("blur", onBlur);
         window.removeEventListener("focus", onActive);
       };
-    },
-  });
+    });
+  },
 });

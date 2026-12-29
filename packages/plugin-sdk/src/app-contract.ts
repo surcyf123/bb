@@ -1172,10 +1172,54 @@ export interface PluginNavPanelRegistration {
 export interface ExperimentalThreadTabActionContext
   extends ExperimentalPluginActionContext, ExperimentalThreadTabProps {}
 
-/** Where a plugin tab belongs. Navigation panels are owned by the registering plugin. */
+/**
+ * Where a plugin tab belongs: threads, one navigation panel of the registering
+ * plugin, or with `panel` every side panel bb shows (threads, the New thread
+ * screen and every plugin's pages). `panel` needs `availability: "action"`.
+ */
 export type ExperimentalTabContext =
   | { kind: "thread" }
-  | { kind: "nav-panel"; panelId: string };
+  | { kind: "nav-panel"; panelId: string }
+  | { kind: "panel" };
+
+/**
+ * Where new work started from a side panel should run, such as a terminal: the
+ * thread's environment or the worktree picked in the New tab page, or on the
+ * New thread screen the picked environment, or the picked machine and the
+ * project's folder there (null when the project has none).
+ */
+export type ExperimentalPanelLocation =
+  | { kind: "environment"; environmentId: string }
+  | { kind: "host"; hostId: string; path: string | null };
+
+/** The side panel a `{ kind: "panel" }` tab is in, and what it belongs to. */
+export type ExperimentalPanelSurface = {
+  /** Null when nothing is picked, and always on plugin pages. */
+  location: ExperimentalPanelLocation | null;
+} & (
+  | {
+      kind: "thread";
+      threadId: string;
+      environment: ExperimentalThreadEnvironment | null;
+    }
+  /** The New thread screen; `projectId` is null without a project. */
+  | { kind: "new-thread"; projectId: string | null }
+  /** A plugin's page, which can belong to another plugin. */
+  | { kind: "plugin-page"; pluginId: string; panelId: string; subPath: string }
+);
+
+/** Props of a `{ kind: "panel" }` tab; its component also gets `params`. */
+export interface ExperimentalPanelTabProps {
+  surface: ExperimentalPanelSurface;
+}
+
+/** How an action tab's row looks in the New tab page. */
+export interface ExperimentalTabLauncher<Props> {
+  /** Id of one of this plugin's commands; the row shows its shortcut. */
+  command?: string;
+  /** Drawn at the end of the row, such as a small machine picker. */
+  trailing?: ComponentType<Props>;
+}
 
 export interface ExperimentalTabReference {
   id: string;
@@ -1190,12 +1234,27 @@ type ExperimentalTabCommon = ExperimentalTabReference & {
   layout?: "padded" | "flush";
 };
 
+/**
+ * What bb shows for an open tab outside its content: in the tab strip, the
+ * phone tab pager and `experimental_usePanelTabs()`. An omitted field keeps
+ * bb's own: the title the tab was opened with, no status, the registered icon.
+ */
+export interface ExperimentalTabPresentation {
+  title?: string;
+  /** A short secondary label, such as "exited". Null shows none. */
+  status?: string | null;
+  icon?: BbIconName;
+}
+
 type ExperimentalTabLifecycle<Props, Context> =
   | {
       availability: "fixed";
       component: ComponentType<Props>;
       run?: never;
       params?: never;
+      launcher?: never;
+      usePresentation?: never;
+      onClose?: never;
     }
   | {
       availability: "action";
@@ -1205,13 +1264,35 @@ type ExperimentalTabLifecycle<Props, Context> =
       run?(
         context: Context & ExperimentalPluginActionContext,
       ): void | Promise<void>;
+      launcher?: ExperimentalTabLauncher<Props>;
+      /**
+       * A hook that returns the live title, status and icon of one open tab.
+       * bb runs it for every open instance, also while another tab is showing
+       * or the side panel is closed, so read only what the tab strip needs.
+       * If it throws, the tab keeps the title it was opened with.
+       */
+      usePresentation?(
+        props: Props & { params: JsonValue | null },
+      ): ExperimentalTabPresentation;
+      /**
+       * Runs after the user or `closeTab` closes one instance, to end what the
+       * tab was showing. If it throws or rejects, bb puts the tab back. It does
+       * not run when bb drops the tab itself, such as when the thread is
+       * deleted, or while this plugin is not loaded. bb's "Reopen closed tab"
+       * skips tabs with `onClose`.
+       */
+      onClose?(
+        context: Props & { params: JsonValue | null },
+      ): void | Promise<void>;
     };
 
 type ExperimentalTabContextProps<C extends ExperimentalTabContext> = C extends {
   kind: "thread";
 }
   ? ExperimentalThreadTabProps
-  : PluginNavPanelProps;
+  : C extends { kind: "panel" }
+    ? ExperimentalPanelTabProps
+    : PluginNavPanelProps;
 
 type ExperimentalTabInput<
   C extends ExperimentalTabContext,
@@ -1227,9 +1308,14 @@ type ExperimentalTabInput<
   useVisible?(props: ExperimentalTabContextProps<C>): boolean;
 } & (A extends "fixed"
   ? {
-      component: ComponentType<ExperimentalTabContextProps<C>>;
+      component: C extends { kind: "panel" }
+        ? never
+        : ComponentType<ExperimentalTabContextProps<C>>;
       run?: never;
       params?: never;
+      launcher?: never;
+      usePresentation?: never;
+      onClose?: never;
       experimental_target?: ExperimentalFixedTabTargetContract<JsonValue>;
     }
   : {
@@ -1241,12 +1327,29 @@ type ExperimentalTabInput<
         context: ExperimentalTabContextProps<C> &
           ExperimentalPluginActionContext,
       ): void | Promise<void>;
+      launcher?: ExperimentalTabLauncher<ExperimentalTabContextProps<C>>;
+      usePresentation?(
+        props: ExperimentalTabContextProps<C> & { params: JsonValue | null },
+      ): ExperimentalTabPresentation;
+      onClose?(
+        context: ExperimentalTabContextProps<C> & { params: JsonValue | null },
+      ): void | Promise<void>;
       experimental_target?: never;
     });
 
 /** One registration for pinned destinations and actions opening closable instances. */
 export type ExperimentalTabRegistration = ExperimentalTabCommon &
   (
+    | ({
+        context: { kind: "panel" };
+        useVisible?(props: ExperimentalPanelTabProps): boolean;
+      } & ExperimentalTabLifecycle<
+        ExperimentalPanelTabProps,
+        ExperimentalPanelTabProps
+      > & {
+          availability: "action";
+          experimental_target?: never;
+        })
     | ({
         context: { kind: "thread" };
         useVisible?(props: ExperimentalThreadTabProps): boolean;
@@ -2094,6 +2197,22 @@ export interface ExperimentalThreadInfoProps {
    * thread has no environment. Read its state (host, checkout, git) yourself.
    */
   environment: ExperimentalThreadEnvironment | null;
+}
+
+/** One of bb's own rows {@link ExperimentalThreadInfoEnvironmentRowsProps.omitRows} can leave out. */
+export type ExperimentalThreadInfoEnvironmentRowId = "environment" | "machine";
+
+/** Props of {@link PluginSdkApp.experimental_ThreadInfoEnvironmentRows}. */
+export interface ExperimentalThreadInfoEnvironmentRowsProps extends ExperimentalThreadInfoProps {
+  /**
+   * bb's own rows to leave out, for a caller that already shows what they
+   * say above the rows: `"environment"` (the environment's kind and name) and
+   * `"machine"` (its machine and whether it is connected). The Git plugin's
+   * Worktrees section leaves out the Environment row, since each worktree's
+   * heading names it, and the Machine row too when it groups worktrees under
+   * a heading per machine. Default: none.
+   */
+  omitRows?: readonly ExperimentalThreadInfoEnvironmentRowId[];
 }
 
 /**
@@ -3342,6 +3461,159 @@ export interface PluginDiffRendererRegistration {
   component: ComponentType<PluginDiffRendererProps>;
 }
 
+/** A terminal, as `bb.sdk.terminals.get` returns it. */
+export type ExperimentalTerminalSession = Awaited<
+  ReturnType<BbSdkAreas["terminals"]["get"]>
+>;
+
+/** The colors a terminal draws with. The names are those of an xterm.js theme. */
+export type ExperimentalTerminalColor =
+  | "background"
+  | "foreground"
+  | "cursor"
+  | "cursorAccent"
+  | "selectionBackground"
+  | "selectionInactiveBackground"
+  | "black"
+  | "red"
+  | "green"
+  | "yellow"
+  | "blue"
+  | "magenta"
+  | "cyan"
+  | "white"
+  | "brightBlack"
+  | "brightRed"
+  | "brightGreen"
+  | "brightYellow"
+  | "brightBlue"
+  | "brightMagenta"
+  | "brightCyan"
+  | "brightWhite";
+
+/** How the user's theme wants a terminal to look. A new object when it changes. */
+export interface ExperimentalTerminalAppearance {
+  /** CSS colors. One that the theme does not set is undefined. */
+  colors: Readonly<Record<ExperimentalTerminalColor, string | undefined>>;
+  /** A CSS `font-family` list. */
+  fontFamily: string;
+}
+
+export type ExperimentalTerminalConnectionState =
+  | "connecting"
+  | "attached"
+  | "reconnecting"
+  | "closed";
+
+export interface ExperimentalTerminalConnectOptions {
+  /** The size you draw at now, in character cells. */
+  cols: number;
+  rows: number;
+  /**
+   * Draw these bytes, then call `drawn`. bb slows down a program that prints
+   * faster than you draw. The first bytes are what the terminal printed
+   * before you connected. A function that takes only `data` has drawn them
+   * when it returns.
+   */
+  onOutput(data: Uint8Array, drawn: () => void): void;
+  /** Some output is lost. Clear the screen; what comes next starts anew. */
+  onReset(): void;
+  /** Show this line in the terminal, apart from what programs print. */
+  onNotice(text: string): void;
+  onStateChange(state: ExperimentalTerminalConnectionState): void;
+}
+
+/** A live link to one terminal. bb reconnects it by itself. */
+export interface ExperimentalTerminalConnection {
+  /**
+   * Send what the user types, or what the terminal answers to a program. bb
+   * drops it while the terminal is not running, and while you still draw old
+   * output, so that a program does not get the answer to an old question.
+   */
+  send(data: string): void;
+  resize(size: { cols: number; rows: number }): void;
+  close(): void;
+}
+
+/** A file that a terminal names. */
+export interface ExperimentalTerminalFile {
+  path: string;
+  /**
+   * The folder a relative `path` starts at. Default: the one the terminal
+   * was opened in.
+   */
+  cwd?: string;
+  /** From 1. */
+  line?: number;
+  /** From 1. */
+  column?: number;
+}
+
+/** Props passed to an `experimental_terminalRenderer` component. */
+export interface ExperimentalTerminalRendererProps {
+  /** The terminal to draw. Another `id` means another terminal. */
+  session: ExperimentalTerminalSession;
+  /**
+   * False while the panel around the terminal is closed. The terminal stays
+   * mounted, so that it is ready when the panel opens again.
+   */
+  isOpen: boolean;
+  /** Take the focus when you can, then call `onAutoFocusHandled`. */
+  autoFocus: boolean;
+  onAutoFocusHandled(): void;
+  /**
+   * Grows by one each time the user asks to find text in the terminal. Open
+   * your search when it grows; the number that you start with is an old one.
+   */
+  findRequest: number;
+  /** The user's "copy on select" setting. */
+  copyOnSelect: boolean;
+  appearance: ExperimentalTerminalAppearance;
+  /** Connect to `session`. Close the connection when `session.id` changes. */
+  connect(
+    options: ExperimentalTerminalConnectOptions,
+  ): ExperimentalTerminalConnection;
+  /**
+   * Run bb's own shortcut for a key pressed in the terminal. True when bb had
+   * one, so that the key must not reach the program.
+   */
+  dispatchAppCommandKey(event: KeyboardEvent): boolean;
+  /** Open a web address the way the user's settings say. */
+  openUrl(url: string): void;
+  /** Open a file of the terminal's machine in bb. */
+  openFile(file: ExperimentalTerminalFile): void;
+  /** Quote text in the message box. Null where there is none. */
+  addToChat: ((text: string) => void) | null;
+  /** The program in the terminal set a title. */
+  onTitleChange(title: string): void;
+  /** Give a phone's tap feedback. Does nothing on other devices. */
+  tapFeedback(): void;
+}
+
+/**
+ * Draw the inside of a terminal: its text, cursor, selection and search. bb
+ * keeps the tabs, the shell and the connection, and shows its own message for
+ * a terminal that is starting or gone.
+ *
+ * Exclusive (see "Exclusive slots" in the Plugin Guide); the user's pick is
+ * `terminal.provider`, which can also choose bb's own terminal
+ * (`__builtin__`). A component that crashes is replaced by bb's own.
+ */
+export interface ExperimentalTerminalRendererRegistration {
+  /** Unique within the plugin; letters, digits, `-`, `_`. */
+  id: string;
+  /** Label shown in Settings → Appearance and capability details. */
+  title: string;
+  /** Optional one-line description shown with the choice. */
+  description?: string;
+  component: ComponentType<ExperimentalTerminalRendererProps>;
+  /**
+   * bb calls this when the user opens a panel that can hold terminals. Start
+   * to load what you need, so that the first terminal shows sooner.
+   */
+  preload?(): void;
+}
+
 /**
  * Props passed to an `experimental_composer` component. Deliberately empty:
  * the component reads everything through `experimental_useComposerRenderer()`
@@ -3538,6 +3810,8 @@ export interface ExperimentalComposerCommandSearch {
 export interface ExperimentalComposerPendingUpload {
   id: string;
   file: File;
+  /** Already uploaded paths picked after this file. Preview it before the first one still present. */
+  followingPaths?: readonly string[];
 }
 
 /** The draft's attachments and bb's upload pipeline for them. */
@@ -4653,6 +4927,12 @@ export interface PluginTimelineRendererRow {
   kind: string;
   /** The tool name for a `"tool"` row; null for an extension row. */
   toolName: string | null;
+  /**
+   * The call id of a `"tool"` row; null for an extension or form row. For a
+   * call to one of this plugin's agent tools it equals the `callId` the
+   * tool's `execute` received.
+   */
+  callId: string | null;
   status: PluginTimelineRowStatus;
   startedAt: number;
   completedAt: number | null;
@@ -4686,7 +4966,8 @@ export interface PluginTimelineRendererProps {
  * Render the expanded body of the timeline rows this plugin owns: its own
  * extension item kinds (`"<pluginId>/<name>"`, where `<pluginId>` is this
  * plugin), and `"tool"` for the generic tool items of the providers this
- * plugin registered. Core kinds (message, command, fileChange, fileRead,
+ * plugin registered. A `"tool"` registration with `ownsTool` renders the
+ * rows of this plugin's own agent tools instead, in any provider's thread. Core kinds (message, command, fileChange, fileRead,
  * search, delegation, planSteps, …) always use the core renderers and are
  * customized through the bridge's presentation alone.
  *
@@ -4702,6 +4983,17 @@ export interface PluginTimelineRendererRegistration {
    * `"tool"` for the generic tool items of this plugin's providers.
    */
   kind: string;
+  /**
+   * Only with `kind: "tool"`. Makes this registration render the rows of
+   * the agent tools this plugin registered (`bb.agents.registerTool` or a
+   * tool source) in any provider's thread, rather than the tool rows of this
+   * plugin's providers. bb asks it with the tool's own name for each tool row
+   * that came from bb's tools, with the `"bb:"` server prefix some bridges
+   * add removed. Answer true only for this plugin's own tools: when two
+   * plugins claim a tool, the first by plugin id renders it. A claimed row
+   * takes precedence over the provider's `"tool"` renderer.
+   */
+  ownsTool?: (toolName: string) => boolean;
   component: ComponentType<PluginTimelineRendererProps>;
 }
 
@@ -4945,6 +5237,13 @@ export interface PluginAppSlots {
    * docs/api_to_audit.md.
    */
   experimental_diffRenderer(registration: PluginDiffRendererRegistration): void;
+  /**
+   * Draw terminals (see {@link ExperimentalTerminalRendererRegistration}).
+   * Experimental: see docs/api_to_audit.md.
+   */
+  experimental_terminalRenderer(
+    registration: ExperimentalTerminalRendererRegistration,
+  ): void;
   /**
    * Replace the input box of bb's thread composer (see
    * {@link ExperimentalComposerRegistration}). Experimental: see
@@ -6355,7 +6654,9 @@ export type ExperimentalTabTargetReference<Target extends JsonValue> =
  * Fixed tabs accept a session-only `target`, validated by the tab's
  * `experimental_target`. Action tabs accept persisted `params`, which
  * identify the instance (opening with the same params focuses the existing
- * tab), and a `title`.
+ * tab), and a `title`. Pass a `key` to identify the instance by the key
+ * instead: opening the same key again focuses the existing tab and gives it
+ * the new params and title.
  */
 export type ExperimentalOpenTabOptions =
   | {
@@ -6363,11 +6664,14 @@ export type ExperimentalOpenTabOptions =
       target?: JsonValue;
       params?: never;
       title?: never;
+      key?: never;
     }
   | {
       tab: ExperimentalTabReference & { availability: "action" };
       params?: JsonValue;
       title?: string;
+      /** Identifies the instance in place of `params`; not empty. Persisted. */
+      key?: string;
       target?: never;
     };
 
@@ -6402,7 +6706,7 @@ export interface ExperimentalPanelController {
   /**
    * Close the side panel if this tab is showing — a fixed tab selected with
    * the panel open (`target` is ignored), or the action tab instance with the
-   * same `params` selected — otherwise `openTab(options)`.
+   * same `key`, or without one the same `params`, selected — otherwise `openTab(options)`.
    */
   toggleTab(options: ExperimentalOpenTabOptions): boolean;
   /** Close the side panel. */
@@ -6827,7 +7131,11 @@ export interface PluginSdkApp {
     scheme: string | null,
   ): Promise<string[]>;
   experimental_PluginRpcCallError: typeof experimental_PluginRpcCallError;
-  experimental_useRpcRefresh(): { refresh(): void; isRefreshing: boolean };
+  /** `only` is one read of the new plugin API. Without it, this covers every read of the plugin. */
+  experimental_useRpcRefresh(only?: object): {
+    refresh(): void;
+    isRefreshing: boolean;
+  };
   /** Read tagged plugin data through BB's shared query cache and realtime lifecycle. */
   experimental_useRpcQuery<
     Contract extends PluginRpcContract,
@@ -7588,6 +7896,20 @@ export interface PluginSdkApp {
    * Experimental: see docs/api_to_audit.md.
    */
   experimental_ThreadInfo: ComponentType<ExperimentalThreadTabProps>;
+  /**
+   * The environment part of the Info tab's details block: every
+   * `experimental_threadInfoRow` in the environment, pull request and git
+   * groups of {@link PluginSdkApp.experimental_THREAD_INFO_ROW_GROUPS}, bb's
+   * Environment, Machine and Directory rows included, mounted for
+   * `environment`. bb's Info tab draws a thread's own environment with it.
+   * Render it with another environment the thread works in to show that
+   * environment exactly as a thread running in it would, as the Git plugin's
+   * Worktrees section does for each worktree a thread without an environment
+   * made, with `omitRows` for what its own headings already say. It draws
+   * the rows alone: put it in a column, as the details block does.
+   * Experimental: see docs/api_to_audit.md.
+   */
+  experimental_ThreadInfoEnvironmentRows: ComponentType<ExperimentalThreadInfoEnvironmentRowsProps>;
   /**
    * bb's collapsible card for the stack above a thread's composer (see
    * {@link ExperimentalCollapsibleStackCardProps}). Render it from a

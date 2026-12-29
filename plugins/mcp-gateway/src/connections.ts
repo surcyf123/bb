@@ -1,129 +1,37 @@
 import { randomBytes } from "node:crypto";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { StorageApi } from "@get-bb/plugin";
 import { z } from "zod";
 import type { SecretBox } from "./secrets.js";
+import {
+  envNameSchema,
+  envValueSchema,
+  launchSpecSchema,
+  normalizeSpec,
+} from "./stdio/spec.js";
+import type { LaunchSpec } from "./stdio/spec.js";
+import {
+  SLUG_MAX_LENGTH,
+  eraPreferenceSchema,
+  importedFromSchema,
+  createdBySchema,
+  envValuesSchema,
+  newConnectionSchema,
+  newCommandConnectionSchema,
+  connectionUpdateSchema,
+} from "./connection-schemas.js";
+import type {
+  Connection,
+  NewConnection,
+  NewCommandConnection,
+  ConnectionOrigin,
+  ConnectionUpdate,
+} from "./connection-schemas.js";
 
-type Database = ReturnType<BbPluginApi["storage"]["database"]>;
+type Database = ReturnType<StorageApi["sqlite"]>;
 
-export const SLUG_PATTERN = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/u;
-export const SLUG_MAX_LENGTH = 32;
-export const slugSchema = z
-  .string()
-  .max(SLUG_MAX_LENGTH)
-  .regex(SLUG_PATTERN, "use lowercase letters, digits and single underscores");
-
-export const eraPreferenceSchema = z.enum(["auto", "modern", "legacy"]);
-export type EraPreference = z.infer<typeof eraPreferenceSchema>;
-
-const HEADER_NAME_PATTERN = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/u;
-
-const RESERVED_HEADERS = new Set([
-  "accept",
-  "connection",
-  "content-length",
-  "content-type",
-  "host",
-  "last-event-id",
-  "mcp-method",
-  "mcp-name",
-  "mcp-protocol-version",
-  "mcp-session-id",
-  "transfer-encoding",
-]);
-export const headersSchema = z
-  .record(z.string(), z.string().max(8192))
-  .superRefine((headers, context) => {
-    for (const name of Object.keys(headers)) {
-      const lower = name.toLowerCase();
-      if (!HEADER_NAME_PATTERN.test(name)) {
-        context.addIssue({
-          code: "custom",
-          message: `"${name}" is not a header name`,
-        });
-      } else if (
-        RESERVED_HEADERS.has(lower) ||
-        lower.startsWith("mcp-param-")
-      ) {
-        context.addIssue({
-          code: "custom",
-          message: `the gateway sets "${name}" itself`,
-        });
-      }
-    }
-  });
-
-export const serverUrlSchema = z.url().superRefine((value, context) => {
-  const url = new URL(value);
-  if (url.protocol !== "https:" && url.protocol !== "http:") {
-    context.addIssue({
-      code: "custom",
-      message: "use an http or https address",
-    });
-  }
-  if (url.username !== "" || url.password !== "") {
-    context.addIssue({
-      code: "custom",
-      message: "put credentials in a header, not in the address",
-    });
-  }
-});
-
-export const importedFromSchema = z.strictObject({
-  hostId: z.string(),
-  agent: z.string(),
-  path: z.string(),
-  name: z.string(),
-});
-export type ImportedFrom = z.infer<typeof importedFromSchema>;
-
-export const createdBySchema = z.union([
-  z.literal("user"),
-  z.string().regex(/^thread:.+$/u),
-]);
-
-export const connectionSchema = z.strictObject({
-  id: z.string(),
-  slug: slugSchema,
-  name: z.string(),
-  url: z.string(),
-  era: eraPreferenceSchema,
-  enabled: z.boolean(),
-  homeProjectId: z.string().nullable(),
-  headerNames: z.array(z.string()),
-  createdBy: createdBySchema,
-  importedFrom: importedFromSchema.nullable(),
-  createdAt: z.number(),
-  updatedAt: z.number(),
-});
-export type Connection = z.infer<typeof connectionSchema>;
-
-export const newConnectionSchema = z.strictObject({
-  name: z.string().trim().min(1).max(80),
-  slug: slugSchema.optional(),
-  url: serverUrlSchema,
-  era: eraPreferenceSchema.default("auto"),
-  headers: headersSchema.default({}),
-  enabled: z.boolean().default(true),
-  homeProjectId: z.string().min(1).nullable().default(null),
-});
-export type NewConnection = z.input<typeof newConnectionSchema>;
-
-export interface ConnectionOrigin {
-  createdBy: z.infer<typeof createdBySchema>;
-  importedFrom: ImportedFrom | null;
-}
+export * from "./connection-schemas.js";
 
 const BY_USER: ConnectionOrigin = { createdBy: "user", importedFrom: null };
-
-export const connectionUpdateSchema = z.strictObject({
-  name: z.string().trim().min(1).max(80).optional(),
-  url: serverUrlSchema.optional(),
-  era: eraPreferenceSchema.optional(),
-  enabled: z.boolean().optional(),
-  homeProjectId: z.string().min(1).nullable().optional(),
-  headers: headersSchema.optional(),
-});
-export type ConnectionUpdate = z.infer<typeof connectionUpdateSchema>;
 
 const rowSchema = z.object({
   id: z.string(),
@@ -137,6 +45,8 @@ const rowSchema = z.object({
   home_project_id: z.string().nullable(),
   created_by: z.string(),
   imported_from: z.string().nullable(),
+  command: z.string().nullable().optional(),
+  env_sealed: z.string().nullable().optional(),
   created_at: z.number(),
   updated_at: z.number(),
 });
@@ -169,6 +79,7 @@ export class ConnectionError extends Error {
 
 export interface ResolvedConnection extends Connection {
   headers: Record<string, string>;
+  env: Record<string, string>;
 }
 
 export interface ConnectionStore {
@@ -179,11 +90,15 @@ export interface ConnectionStore {
   listEnabled(): ResolvedConnection[];
   resolveMany(ids: ReadonlySet<string>): ResolvedConnection[];
   add(input: NewConnection, origin?: ConnectionOrigin): Connection;
+  addCommand(
+    input: NewCommandConnection,
+    origin?: ConnectionOrigin,
+  ): Connection;
   update(id: string, update: ConnectionUpdate): Connection;
   remove(id: string): void;
 }
 
-export function suggestSlug(name: string, url: string): string {
+export function suggestSlug(name: string, url: string | null): string {
   const fromText = (text: string): string =>
     text
       .toLowerCase()
@@ -192,7 +107,7 @@ export function suggestSlug(name: string, url: string): string {
       .replace(/_+$/u, "")
       .slice(0, SLUG_MAX_LENGTH)
       .replace(/_+$/u, "");
-  const host = new URL(url).hostname
+  const host = (url === null ? "" : (URL.parse(url)?.hostname ?? ""))
     .split(".")
     .filter(
       (label) =>
@@ -216,11 +131,18 @@ export function createConnectionStore(
   box: SecretBox,
   now: () => number = Date.now,
 ): ConnectionStore {
+  const commandOf = (row: Row): LaunchSpec | null =>
+    row.command === null || row.command === undefined
+      ? null
+      : launchSpecSchema.parse(JSON.parse(row.command));
   const toConnection = (row: Row): Connection => ({
     id: row.id,
     slug: row.slug,
     name: row.name,
+    transport:
+      row.command === null || row.command === undefined ? "http" : "stdio",
     url: row.url,
+    command: commandOf(row),
     era: row.era,
     enabled: row.enabled === 1,
     homeProjectId: row.home_project_id,
@@ -245,6 +167,27 @@ export function createConnectionStore(
     }
     return z.record(z.string(), z.string()).parse(JSON.parse(opened));
   };
+  const envPurpose = (id: string): string => `connection-env:${id}`;
+  const openEnv = (row: Row): Record<string, string> => {
+    if (row.env_sealed === null || row.env_sealed === undefined) return {};
+    const opened = box.open(row.env_sealed, envPurpose(row.id));
+    if (opened === null) {
+      throw new ConnectionError(
+        "invalid",
+        `the stored environment values of "${row.name}" cannot be read; enter them again`,
+      );
+    }
+    return envValuesSchema.parse(JSON.parse(opened));
+  };
+  const sealEnv = (id: string, env: Record<string, string>): string | null =>
+    Object.keys(env).length === 0
+      ? null
+      : box.seal(JSON.stringify(env), envPurpose(id));
+  const resolveRow = (row: Row): ResolvedConnection => ({
+    ...toConnection(row),
+    headers: openHeaders(row),
+    env: openEnv(row),
+  });
   const sealHeaders = (
     id: string,
     headers: Record<string, string>,
@@ -290,9 +233,7 @@ export function createConnectionStore(
     },
     resolve(id) {
       const row = byId(id);
-      return row === null
-        ? null
-        : { ...toConnection(row), headers: openHeaders(row) };
+      return row === null ? null : resolveRow(row);
     },
     listEnabled: () =>
       z
@@ -304,7 +245,7 @@ export function createConnectionStore(
             )
             .all(),
         )
-        .map((row) => ({ ...toConnection(row), headers: openHeaders(row) })),
+        .map(resolveRow),
     resolveMany(ids) {
       if (ids.size === 0) return [];
       const wanted = [...ids];
@@ -317,7 +258,7 @@ export function createConnectionStore(
             )
             .all(...wanted),
         )
-        .map((row) => ({ ...toConnection(row), headers: openHeaders(row) }));
+        .map(resolveRow);
     },
     add(input, origin = BY_USER) {
       const parsed = newConnectionSchema.parse(input);
@@ -355,11 +296,91 @@ export function createConnectionStore(
       if (row === null) throw new Error("the new connection was not stored");
       return toConnection(row);
     },
+    addCommand(input, origin = BY_USER) {
+      const parsed = newCommandConnectionSchema.parse(input);
+      if (parsed.slug !== undefined && bySlug(parsed.slug) !== null) {
+        throw new ConnectionError(
+          "conflict",
+          `the short name "${parsed.slug}" is taken`,
+        );
+      }
+      const command = normalizeSpec(parsed.command);
+      const extra = Object.keys(parsed.env).filter(
+        (name) => !command.env.includes(name),
+      );
+      if (extra.length > 0) {
+        throw new ConnectionError(
+          "invalid",
+          `${extra.join(", ")} is not one of the command's environment variables`,
+        );
+      }
+      const id = `mcpc_${randomBytes(9).toString("base64url")}`;
+      const base = command.command.split(/[\\/]/u).pop() ?? "";
+      const slug =
+        parsed.slug ??
+        freeSlug(suggestSlug(parsed.name, null) || suggestSlug(base, null));
+      const at = now();
+      db.prepare(
+        `INSERT INTO connections (id, slug, name, url, era, enabled, headers_sealed, header_names, home_project_id, created_by, imported_from, command, env_sealed, created_at, updated_at)
+         VALUES (?, ?, ?, '', ?, ?, NULL, '[]', ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        id,
+        slug,
+        parsed.name,
+        parsed.era,
+        Number(parsed.enabled),
+        parsed.homeProjectId,
+        origin.createdBy,
+        origin.importedFrom === null
+          ? null
+          : JSON.stringify(importedFromSchema.parse(origin.importedFrom)),
+        JSON.stringify(command),
+        sealEnv(id, parsed.env),
+        at,
+        at,
+      );
+      const row = byId(id);
+      if (row === null) throw new Error("the new connection was not stored");
+      return toConnection(row);
+    },
     update(id, update) {
       const parsed = connectionUpdateSchema.parse(update);
       const row = byId(id);
       if (row === null)
         throw new ConnectionError("not_found", `no connection "${id}"`);
+      const isCommand = row.command !== null && row.command !== undefined;
+      if (
+        isCommand &&
+        (parsed.url !== undefined || parsed.headers !== undefined)
+      ) {
+        throw new ConnectionError(
+          "invalid",
+          "a connection that runs a command has no address or headers",
+        );
+      }
+      if (
+        !isCommand &&
+        (parsed.command !== undefined || parsed.env !== undefined)
+      ) {
+        throw new ConnectionError(
+          "invalid",
+          "a connection to an address has no command or environment",
+        );
+      }
+      if (parsed.command !== undefined || parsed.env !== undefined) {
+        const current = parsed.command ?? commandOf(row);
+        if (current === null) {
+          throw new ConnectionError("invalid", "the connection has no command");
+        }
+        const command = normalizeSpec(current);
+        const env = parsed.env ?? openEnv(row);
+        const kept = Object.fromEntries(
+          Object.entries(env).filter(([name]) => command.env.includes(name)),
+        );
+        db.prepare(
+          "UPDATE connections SET command = ?, env_sealed = ? WHERE id = ?",
+        ).run(JSON.stringify(command), sealEnv(id, kept), id);
+      }
       db.prepare(
         `UPDATE connections SET name = ?, url = ?, era = ?, enabled = ?, home_project_id = ?, headers_sealed = ?, header_names = ?, updated_at = ?
          WHERE id = ?`,

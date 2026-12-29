@@ -1,5 +1,9 @@
 import { serve } from "@hono/node-server";
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import {
+  createFakePluginHost,
+  makeThreadResponse,
+  startPlugin,
+} from "@get-bb/plugin/testing";
 import {
   Client,
   StreamableHTTPClientTransport,
@@ -7,7 +11,7 @@ import {
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { z } from "zod";
-import plugin, { EXPERIMENT_KEY } from "./server.js";
+import entry, { EXPERIMENT_KEY } from "./server.js";
 import { createFakeServer } from "./testing/fake-server.js";
 import { firstText } from "./testing/harness.js";
 import { TOKEN_HEADER } from "./tokens.js";
@@ -37,6 +41,13 @@ async function listen(
     port: 0,
     hostname: "127.0.0.1",
   });
+  if ("closeIdleConnections" in server) {
+    server.on("request", (_request, response) => {
+      response.once("finish", () => {
+        if (!server.listening) server.closeIdleConnections();
+      });
+    });
+  }
   await new Promise((resolve) => server.once("listening", resolve));
   cleanups.push(async () => {
     await fake.close();
@@ -46,7 +57,7 @@ async function listen(
   return `http://127.0.0.1:${port}/mcp`;
 }
 
-function load(experiments: readonly string[] = [EXPERIMENT_KEY]) {
+async function load(experiments: readonly string[] = [EXPERIMENT_KEY]) {
   const host = createFakePluginHost({
     pluginId: "bb--mcp-gateway",
     loopbackBaseUrl: "http://127.0.0.1:4000",
@@ -54,7 +65,7 @@ function load(experiments: readonly string[] = [EXPERIMENT_KEY]) {
   });
   cleanups.push(() => host.harness.lifecycle.dispose());
   host.harness.sdk.stub("projects.list", () => []);
-  plugin(host.bb);
+  await startPlugin(entry, { bb: host.bb });
   const cli = async (...argv: string[]) => {
     const result = await host.harness.behavior.runCli(argv);
     return {
@@ -72,15 +83,15 @@ const tokenOutput = z.object({
 });
 
 describe("the gateway plugin", () => {
-  it("registers nothing while the experiment is off", () => {
-    const { host } = load([]);
+  it("registers nothing while the experiment is off", async () => {
+    const { host } = await load([]);
     expect(host.harness.registrations.httpRoutes).toEqual([]);
     expect(host.harness.registrations.cli).toBeNull();
   });
 
   it("adds a server, lists its tools and calls one from the CLI", async () => {
     const url = await listen("legacy", "s3cret");
-    const { cli } = load();
+    const { cli } = await load();
     expect((await cli("list")).stdout).toContain("No connections yet");
 
     const refused = await cli("add", url, "--name", "Docs");
@@ -90,7 +101,7 @@ describe("the gateway plugin", () => {
     const added = await cli("add", url, "--name", "Docs", "--bearer", "s3cret");
     expect(added.exitCode).toBe(0);
     expect(added.stdout).toContain('Added "Docs" as docs.');
-    expect(added.stdout).toContain("protocol 2025-11-25, 5 tools");
+    expect(added.stdout).toContain("protocol 2025-11-25, 6 tools");
 
     const listed = await cli("list", "--json");
     expect(listed.stdout).not.toContain("s3cret");
@@ -109,6 +120,19 @@ describe("the gateway plugin", () => {
       (await cli("call", "docs__echo", "--args", "nope")).exitCode,
     ).not.toBe(0);
 
+    const resources = (await cli("resources")).stdout;
+    expect(resources).toContain("docs+fixture://greeting  A fixed greeting.");
+    expect(resources).toContain("docs+fixture://notes/{id}  A note by id.");
+    expect(resources).toContain("prompt docs__greet  Greets someone.");
+    expect(await cli("read", "docs+fixture://notes/beta")).toMatchObject({
+      exitCode: 0,
+      stdout: "note beta from fake",
+    });
+    expect((await cli("read", "fixture://notes/beta")).exitCode).not.toBe(0);
+    expect(
+      await cli("prompt", "docs__greet", "--args", '{"who":"Ada"}'),
+    ).toMatchObject({ exitCode: 0, stdout: "user: Say hello to Ada." });
+
     await cli("disable", "docs");
     expect((await cli("tools")).stdout).toBe("No tools.");
     expect((await cli("call", "docs__echo")).stdout).toBe(
@@ -123,7 +147,7 @@ describe("the gateway plugin", () => {
 
   it("serves MCP clients that present a token, in both eras, and nobody else", async () => {
     const url = await listen("modern");
-    const { host, cli } = load();
+    const { host, cli } = await load();
     await cli("add", url, "--slug", "fake");
     expect(
       host.harness.registrations.httpRoutes.map((route) => [
@@ -212,9 +236,139 @@ describe("the gateway plugin", () => {
     }
   });
 
+  it("lists, names and revokes the tokens the CLI prints, and ends a revoked token's sessions", async () => {
+    const url = await listen("modern");
+    const { host, cli } = await load();
+    await cli("add", url, "--slug", "fake");
+    const mintedSchema = z.object({
+      token: z.string(),
+      id: z.string(),
+      name: z.string().nullable(),
+      expiresAt: z.string(),
+    });
+    const cursor = mintedSchema.parse(
+      (await cli("token", "--name", "Cursor", "--json")).json(),
+    );
+    const plain = mintedSchema.parse((await cli("token", "--json")).json());
+    expect(cursor.name).toBe("Cursor");
+    expect(plain.name).toBeNull();
+    const text = await cli("token");
+    expect(text.stdout).toMatch(/bb mcp-gateway revoke-token \S+/u);
+
+    const connect = async (token: string) => {
+      const client = new Client(
+        { name: "outside", version: "1" },
+        { versionNegotiation: { mode: "legacy" } },
+      );
+      await client.connect(
+        new StreamableHTTPClientTransport(new URL("http://gateway.test/mcp"), {
+          fetch: async (resource, init) => {
+            const request = new Request(resource, init);
+            const headers = new Headers(request.headers);
+            headers.set(TOKEN_HEADER, token);
+            return host.harness.behavior.fetchHttp(request.method, "/mcp", {
+              headers: Object.fromEntries(headers.entries()),
+              ...(request.method === "POST"
+                ? { body: await request.text() }
+                : {}),
+            });
+          },
+        }),
+      );
+      cleanups.push(() => client.close());
+      return client;
+    };
+    const revoked = await connect(cursor.token);
+    const kept = await connect(plain.token);
+    expect(
+      firstText(
+        await revoked.callTool({
+          name: "fake__echo",
+          arguments: { text: "a" },
+        }),
+      ),
+    ).toBe("echo(modern): a");
+
+    const listedSchema = z.object({
+      tokens: z.array(
+        z.object({
+          id: z.string(),
+          name: z.string(),
+          scope: z.object({
+            threadId: z.string().nullable(),
+            projectId: z.string().nullable(),
+          }),
+          createdAt: z.string(),
+          expiresAt: z.string(),
+          lastUsedAt: z.string().nullable(),
+          revokedAt: z.string().nullable(),
+        }),
+      ),
+    });
+    const listed = listedSchema.parse((await cli("tokens", "--json")).json());
+    expect(listed.tokens.map((token) => [token.id, token.name])).toEqual([
+      [cursor.id, "Cursor"],
+      [plain.id, "CLI"],
+      [expect.any(String), "CLI"],
+    ]);
+    expect(listed.tokens[0]).toMatchObject({
+      scope: { threadId: null, projectId: null },
+      expiresAt: cursor.expiresAt,
+      lastUsedAt: expect.any(String),
+      revokedAt: null,
+    });
+    const listedText = (await cli("tokens")).stdout ?? "";
+    expect(listedText).toContain(`${cursor.id}  Cursor  global connections`);
+    for (const secret of [cursor.token, plain.token]) {
+      expect(listedText).not.toContain(secret);
+      expect(JSON.stringify(listed)).not.toContain(secret);
+    }
+
+    const fromThread = await host.harness.behavior.runCli(
+      ["revoke-token", cursor.id],
+      { threadId: "thr_agent", projectId: "proj_1" },
+    );
+    expect(fromThread.exitCode).not.toBe(0);
+    expect(
+      firstText(
+        await revoked.callTool({
+          name: "fake__echo",
+          arguments: { text: "b" },
+        }),
+      ),
+    ).toBe("echo(modern): b");
+
+    const done = await cli("revoke-token", cursor.id, "--json");
+    expect(done.json()).toEqual({
+      id: cursor.id,
+      outcome: "revoked",
+      ended: 1,
+    });
+    await expect(
+      revoked.callTool({ name: "fake__echo", arguments: { text: "c" } }),
+    ).rejects.toThrow();
+    await expect(connect(cursor.token)).rejects.toThrow();
+    expect(
+      firstText(
+        await kept.callTool({ name: "fake__echo", arguments: { text: "d" } }),
+      ),
+    ).toBe("echo(modern): d");
+    expect(
+      listedSchema.parse((await cli("tokens", "--json")).json()).tokens[0]
+        ?.revokedAt,
+    ).toEqual(expect.any(String));
+    expect((await cli("revoke-token", cursor.id)).stdout).toBe(
+      `Token ${cursor.id} was already revoked.`,
+    );
+    expect((await cli("revoke-token", "nope")).exitCode).not.toBe(0);
+    expect(
+      (await cli("revoke-token", "--", "-nope", "--json")).stdout,
+    ).not.toContain("unknown_option");
+  });
+
   it("offers the same operations over RPC", async () => {
     const url = await listen("modern");
-    const { host } = load();
+    const { host } = await load();
     const rpc = host.harness.behavior.callRpc;
     const added = z
       .object({
@@ -262,9 +416,55 @@ describe("the gateway plugin", () => {
     });
   });
 
+  it("keeps the names its app used before for keys, sign-outs, apps and machines", async () => {
+    const url = await listen("modern");
+    const { host } = await load();
+    host.harness.sdk.stub("hosts.list", () => [
+      { id: "host_bee", name: "bee", status: "connected" },
+    ]);
+    host.harness.sdk.stub("system.config", () => ({
+      primaryHostId: "host_bee",
+    }));
+    const rpc = host.harness.behavior.callRpc;
+    await rpc("connections.add", { name: "Fake", url });
+    expect(
+      await rpc("connections.setHeaderValues", {
+        connection: "fake",
+        values: { "X-Key": "k" },
+      }),
+    ).toMatchObject({ connection: { headerNames: ["X-Key"] } });
+    for (const [method, input] of [
+      ["connections.revokeLaunch", { connection: "fake" }],
+      ["connections.setEnvValues", { connection: "fake", values: {} }],
+    ] as const)
+      await expect(rpc(method, input)).rejects.toMatchObject({
+        code: "invalid",
+      });
+    expect(
+      await rpc("connections.signOut", { connection: "fake" }),
+    ).toMatchObject({ wasSignedIn: false, revoked: false });
+    for (const method of ["organization.signOut", "organization.forget"])
+      expect(await rpc(method, {})).toMatchObject({ configured: false });
+    expect(await rpc("imports.machines", null)).toMatchObject({
+      machines: [{ id: "host_bee" }],
+      defaultId: "host_bee",
+    });
+    expect(await rpc("apps.get", { threadId: "t", callId: "c" })).toEqual({
+      app: null,
+    });
+    for (const [method, input] of [
+      ["apps.callTool", { appId: "none", name: "x", arguments: {} }],
+      ["apps.readResource", { appId: "none", uri: "ui://x" }],
+      ["apps.sendMessage", { appId: "none", text: "hi" }],
+    ] as const)
+      await expect(rpc(method, input)).rejects.toMatchObject({
+        code: "not_found",
+      });
+  });
+
   it("gives agents tools to find and call a connection's tools", async () => {
     const url = await listen("modern");
-    const { host, cli } = load();
+    const { host, cli } = await load();
     await cli("add", url, "--name", "Fake");
     const call = host.harness.behavior.callAgentTool;
 
@@ -275,6 +475,12 @@ describe("the gateway plugin", () => {
       "bb_mcp_search_tools",
       "bb_mcp_call_tool",
       "bb_mcp_test_connection",
+      "bb_mcp_list_resources",
+      "bb_mcp_read_resource",
+      "bb_mcp_get_prompt",
+      "bb_mcp_list_skills",
+      "bb_mcp_load_skill",
+      "bb_mcp_read_skill_file",
       "bb_mcp_add_connection",
       "bb_mcp_import_connections",
       "bb_mcp_update_connection",
@@ -312,13 +518,43 @@ describe("the gateway plugin", () => {
     expect(
       await call("bb_mcp_test_connection", { connection: "nope" }),
     ).toMatchObject({ isError: true });
+
+    const listing = z
+      .object({
+        resources: z.array(z.object({ uri: z.string() })),
+        templates: z.array(z.object({ uriTemplate: z.string() })),
+        prompts: z.array(z.object({ name: z.string() })),
+      })
+      .parse(JSON.parse(String(await call("bb_mcp_list_resources", {}))));
+    expect(listing).toMatchObject({
+      resources: [{ uri: "fake+fixture://greeting" }],
+      templates: [{ uriTemplate: "fake+fixture://notes/{id}" }],
+      prompts: [{ name: "fake__greet" }, { name: "fake__quote" }],
+    });
+    expect(
+      await call("bb_mcp_read_resource", { uri: "fake+fixture://notes/beta" }),
+    ).toEqual({ content: [{ type: "text", text: "note beta from fake" }] });
+    expect(
+      await call("bb_mcp_read_resource", { uri: "fixture://greeting" }),
+    ).toMatchObject({ isError: true });
+    expect(
+      JSON.stringify(
+        await call("bb_mcp_get_prompt", {
+          name: "fake__greet",
+          arguments: { who: "Ada" },
+        }),
+      ),
+    ).toContain("user: Say hello to Ada.");
+    expect(
+      await call("bb_mcp_get_prompt", { name: "fake__nope" }),
+    ).toMatchObject({ isError: true });
   });
 
   it.each(["modern", "legacy"] as const)(
     "shows a %s server's question to the person in the thread and passes the answer on",
     async (era) => {
       const url = await listen(era);
-      const { host, cli } = load();
+      const { host, cli } = await load();
       await cli("add", url, "--name", "Fake");
 
       const pending = host.harness.behavior.callAgentTool(
@@ -350,9 +586,33 @@ describe("the gateway plugin", () => {
     },
   );
 
+  it.each(["thread.archived", "thread.deleted"] as const)(
+    "withdraws the question and ends the call when its thread is %s",
+    async (event) => {
+      const url = await listen("legacy");
+      const { host, cli } = await load();
+      await cli("add", url, "--name", "Fake");
+      const pending = host.harness.behavior.callAgentTool(
+        "bb_mcp_call_tool",
+        { name: "fake__ask_color" },
+        { threadId: "thr_asks" },
+      );
+      await expect
+        .poll(() => host.harness.inspection.pendingInteractions.length)
+        .toBe(1);
+      await host.harness.behavior.emitThreadEvent(event, {
+        thread: makeThreadResponse({ id: "thr_asks" }),
+      });
+      expect(JSON.stringify(await pending)).toContain("its thread was stopped");
+      await expect
+        .poll(() => host.harness.inspection.pendingInteractions.length)
+        .toBe(0);
+    },
+  );
+
   it("ends the call as cancelled when the person dismisses the question", async () => {
     const url = await listen("legacy");
-    const { host, cli } = load();
+    const { host, cli } = await load();
     await cli("add", url, "--name", "Fake");
     const pending = host.harness.behavior.callAgentTool(
       "bb_mcp_call_tool",

@@ -11,6 +11,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactNode,
   type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
@@ -100,7 +101,9 @@ import { useComposerTextEffects } from "@/lib/composer-text-effects";
 import { useLatestRef } from "@bb/shared-ui/hooks/use-latest-ref";
 import {
   getPromptDraftAccessor,
+  insertDraftAttachment,
   sendPromptDraft,
+  type PromptDraftController,
 } from "@/hooks/usePromptDraftStorage";
 import { appToast } from "@/components/ui/app-toast";
 import { useThreadCreationOptions } from "@/hooks/useThreadCreationOptions";
@@ -148,7 +151,6 @@ import {
 import {
   emptyPromptDraftState,
   promptDraftToInput,
-  type PromptDraftAttachment,
   type PromptDraftState,
 } from "@bb/client-core";
 import {
@@ -221,6 +223,7 @@ interface ThreadDetailPromptAreaProps {
   providerCommands: readonly ProviderCommand[] | null;
   sessionOptions: readonly ThreadTimelineSessionOption[] | null;
   modelFallback: ThreadTimelineModelFallback | null;
+  failedTurnNotice: ReactNode;
   activeWorkflows: TimelineWorkflowWorkRow[];
   activeBackgroundCommands: TimelineWorkflowWorkRow[];
   childThreadsSection: ThreadPromptChildThreadsSection | null;
@@ -510,6 +513,7 @@ export function ThreadDetailPromptArea({
   providerCommands,
   sessionOptions,
   modelFallback,
+  failedTurnNotice,
   activeWorkflows,
   activeBackgroundCommands,
   childThreadsSection,
@@ -635,17 +639,12 @@ export function ThreadDetailPromptArea({
     sentMessageEdit?.draft ?? null,
   );
   const updateSentMessageEditDraft = sentMessageEdit?.updateDraft;
-  const addSentMessageEditAttachment = useCallback(
-    (attachment: PromptDraftAttachment) => {
+  const addSentMessageEditAttachment = useCallback<
+    PromptDraftController["addAttachment"]
+  >(
+    (attachment, followingPaths) => {
       updateSentMessageEditDraft?.((current) =>
-        current.attachments.some(
-          (existing) => existing.path === attachment.path,
-        )
-          ? current
-          : {
-              ...current,
-              attachments: [...current.attachments, attachment],
-            },
+        insertDraftAttachment(current, attachment, followingPaths),
       );
     },
     [updateSentMessageEditDraft],
@@ -663,8 +662,7 @@ export function ThreadDetailPromptArea({
     inlinePendingUploads,
   } = useComposerAttachmentUploads({
     projectId,
-    draftStorageKey: promptDraft.storageKey,
-    addDraftAttachment: promptDraft.addAttachment,
+    promptDraft,
     inlineEditSessionId: inlineDraftSession?.editSessionId ?? null,
     inlineSessionRef: inlineDraftSessionRef,
   });
@@ -675,9 +673,9 @@ export function ThreadDetailPromptArea({
     pendingUploads: sentMessagePendingUploads,
   } = useDraftAttachmentUploads({
     projectId,
-    target: sentMessageEdit
+    draft: sentMessageEdit
       ? {
-          key: sentMessageEdit.operationId,
+          storageKey: sentMessageEdit.operationId,
           addAttachment: addSentMessageEditAttachment,
         }
       : null,
@@ -1720,6 +1718,14 @@ export function ThreadDetailPromptArea({
     sentMessageEdit,
     sentMessageEditInput,
   ]);
+  const isPickerModelPending =
+    (isDefaultExecutionOptionsLoading &&
+      defaultExecutionOptions === undefined &&
+      !isFallbackModelActive &&
+      !isHandoffSelection &&
+      executionInputSources.model !== "explicit") ||
+    (!modelCatalogIsSettled &&
+      !modelOptions.some((option) => option.value === selectedModel));
   const bottomExecutionConfig = useMemo(
     () => ({
       providerRouting:
@@ -1733,13 +1739,14 @@ export function ThreadDetailPromptArea({
         hasMultiple: hasMultipleProviders,
       },
       model: {
-        active: effectiveSelectedModel
-          ? { model: effectiveSelectedModel }
-          : null,
-        selected: selectedModel,
+        active:
+          !isPickerModelPending && effectiveSelectedModel
+            ? { model: effectiveSelectedModel }
+            : null,
+        selected: isPickerModelPending ? "" : selectedModel,
         options: modelOptions,
         moreOptions: moreModelOptions,
-        isLoading: isLoadingModels,
+        isLoading: isPickerModelPending || isLoadingModels,
         loadFailed: modelLoadFailed,
         loadError: modelLoadError,
         onChange: handleModelChange,
@@ -1786,6 +1793,7 @@ export function ThreadDetailPromptArea({
       handleModelChange,
       handleProviderChange,
       isLoadingModels,
+      isPickerModelPending,
       modelLoadFailed,
       modelLoadError,
       modelOptions,
@@ -1823,6 +1831,7 @@ export function ThreadDetailPromptArea({
       ...compactExecutionConfig,
       model: {
         ...compactExecutionConfig.model,
+        isLoading: isLoadingModels,
         active: { model: inlineEditingQueuedMessage.model },
         selected: inlineEditingQueuedMessage.model,
         onChange: (model: string) =>
@@ -1866,6 +1875,7 @@ export function ThreadDetailPromptArea({
   }, [
     compactExecutionConfig,
     inlineEditingQueuedMessage,
+    isLoadingModels,
     resolveReasoningForModel,
     updateInlineQueuedMessage,
   ]);
@@ -2494,6 +2504,7 @@ export function ThreadDetailPromptArea({
     <FollowUpPromptBox
       id={composerId}
       attachments={bottomAttachmentsConfig}
+      leadingBanner={pendingInteractionNode ? null : failedTurnNotice}
       stack={pendingInteractionNode ? pendingInteractionStack : promptStack}
       pendingInteraction={pendingInteractionNode}
       activePromptMode={isHandoffSelection ? null : activePromptMode}

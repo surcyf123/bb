@@ -120,6 +120,13 @@ export function compareStandardThreads(
   return activityDelta || compareByCreatedAtDescending(left, right);
 }
 
+export function environmentComposeTarget(group: EnvironmentThreadGroup) {
+  return {
+    projectId: group.nodes[0].thread.projectId,
+    environmentId: group.environmentId,
+  };
+}
+
 function representativeThread(item: ProjectThreadItem): SidebarThread {
   switch (item.kind) {
     case "thread":
@@ -247,13 +254,12 @@ function buildStatsForHiddenThreads(
 
 function buildEnvironmentThreadGroup(
   environmentId: string,
-  environmentProviderId: string | null,
   nodes: EnvironmentThreadGroupNodes,
 ): EnvironmentThreadGroup {
   const hiddenThreads = nodes.flatMap(getNodeAndDescendantThreads);
   return reuseEnvironmentThreadGroup({
     environmentId,
-    environmentProviderId,
+    environmentProviderId: nodes[0].thread.environment?.providerId ?? null,
     nodes,
     stats: buildStatsForHiddenThreads(hiddenThreads),
   });
@@ -296,17 +302,13 @@ export function sortEnvironmentGroupNodes(
   compareThreads: (left: SidebarThread, right: SidebarThread) => number,
 ): ProjectThreadItem {
   if (item.kind !== "environment") return item;
-  const { environmentId, environmentProviderId, nodes } = item.group;
+  const { environmentId, nodes } = item.group;
   const [first, second, ...rest] = [...nodes].sort((left, right) =>
     compareThreads(left.thread, right.thread),
   );
   if (first === undefined || second === undefined) return item;
   return buildEnvironmentItem(
-    buildEnvironmentThreadGroup(environmentId, environmentProviderId, [
-      first,
-      second,
-      ...rest,
-    ]),
+    buildEnvironmentThreadGroup(environmentId, [first, second, ...rest]),
   );
 }
 
@@ -562,7 +564,6 @@ function bucketEnvironmentThreadGroups(
   parentEnvironmentId: string | null,
 ): BucketEnvironmentThreadGroupsResult {
   const nodesByEnvironmentId = new Map<string, ProjectThreadNode[]>();
-  const providerIdByEnvironmentId = new Map<string, string | null>();
   for (const node of nodes) {
     const environment = node.thread.environment;
     const environmentId = environment?.id ?? null;
@@ -572,7 +573,6 @@ function bucketEnvironmentThreadGroups(
       environment?.isWorktree !== true
     )
       continue;
-    providerIdByEnvironmentId.set(environmentId, environment.providerId);
     const bucket = nodesByEnvironmentId.get(environmentId);
     if (bucket) {
       bucket.push(node);
@@ -585,12 +585,10 @@ function bucketEnvironmentThreadGroups(
   const environmentThreadGroups: EnvironmentThreadGroup[] = [];
   for (const [environmentId, bucket] of nodesByEnvironmentId) {
     if (!hasAtLeastTwoThreadNodes(bucket)) continue;
-    const environmentProviderId =
-      providerIdByEnvironmentId.get(environmentId) ?? null;
     bucket.sort((left, right) => compareThreads(left.thread, right.thread));
     groupedEnvironmentIds.add(environmentId);
     environmentThreadGroups.push(
-      buildEnvironmentThreadGroup(environmentId, environmentProviderId, bucket),
+      buildEnvironmentThreadGroup(environmentId, bucket),
     );
   }
 
@@ -912,4 +910,58 @@ export function collectProjectThreadItemNavigationEntries(
   const entries: ProjectThreadItemNavigationEntry[] = [];
   collectProjectThreadItemNavigationEntriesInto(item, context, entries);
   return entries;
+}
+
+function collectProjectThreadItemSelectionThreadIdsInto(
+  item: ProjectThreadItem,
+  context: ProjectThreadItemRowCountContext,
+  threadIds: string[],
+): void {
+  switch (item.kind) {
+    case "thread":
+      threadIds.push(item.node.thread.id);
+      if (context.collapsedThreadIds.has(item.node.thread.id)) return;
+      for (const child of item.node.children) {
+        collectProjectThreadItemSelectionThreadIdsInto(
+          child,
+          context,
+          threadIds,
+        );
+      }
+      return;
+    case "environment":
+      if (context.collapsedEnvironmentIds.has(item.group.environmentId)) {
+        for (const thread of item.group.stats.hiddenThreads) {
+          threadIds.push(thread.id);
+        }
+        return;
+      }
+      for (const node of item.group.nodes) {
+        collectProjectThreadItemSelectionThreadIdsInto(
+          { kind: "thread", node },
+          context,
+          threadIds,
+        );
+      }
+      return;
+    case "section":
+      if (context.collapsedSectionKeys.has(item.group.key)) return;
+      for (const child of item.group.items) {
+        collectProjectThreadItemSelectionThreadIdsInto(
+          child,
+          context,
+          threadIds,
+        );
+      }
+      return;
+  }
+}
+
+export function collectProjectThreadItemSelectionThreadIds(
+  item: ProjectThreadItem,
+  context: ProjectThreadItemRowCountContext,
+): string[] {
+  const threadIds: string[] = [];
+  collectProjectThreadItemSelectionThreadIdsInto(item, context, threadIds);
+  return threadIds;
 }

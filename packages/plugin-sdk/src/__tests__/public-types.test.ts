@@ -8,7 +8,10 @@ import type {
 import type { PluginProviderIconRegistration } from "../app-contract.js";
 
 type ExpectedBbPluginApiKey =
+  | "internal_DO_NOT_USE_database"
+  | "internal_DO_NOT_USE_onThreadWrite"
   | "internal_DO_NOT_USE_recordPluginUse"
+  | "internal_DO_NOT_USE_terminalShells"
   | "agents"
   | "background"
   | "cli"
@@ -101,6 +104,10 @@ const EXPECTED_BACKEND_ROOT_TYPE_EXPORTS = [
   "PluginMentionSearchContext",
   "PluginMentionTrigger",
   "ExperimentalPluginMcpServer",
+  "ExperimentalPluginSourceTool",
+  "ExperimentalPluginSourceToolNamespace",
+  "ExperimentalPluginToolSource",
+  "ExperimentalPluginToolSourceListing",
   "ExperimentalPluginMentionImage",
   "PluginProviderCapabilities",
   "PluginProviderComposerAction",
@@ -143,6 +150,7 @@ const EXPECTED_BACKEND_ROOT_TYPE_EXPORTS = [
   "PluginUi",
   "PluginServerAccess",
   "ServerAccessGrant",
+  "ServerAccessListening",
   "ServerAccessProviderDeclaration",
   "ServerAccessRouteKind",
   "ThreadDeleteFinalizeHookContext",

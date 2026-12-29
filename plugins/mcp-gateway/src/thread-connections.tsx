@@ -1,29 +1,24 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  type ExperimentalThreadContextCardProps,
-  type ExperimentalThreadInfoProps,
-  experimental_Icon as Icon,
-  experimental_InfoList as InfoList,
-  experimental_InfoListRow as InfoListRow,
-  experimental_InfoSection as InfoSection,
-  experimental_ThreadContextCardRow as ThreadContextCardRow,
-  experimental_useExperiment,
-  useBbNavigate,
-  useRealtime,
-  useRpc,
-  type StandardSchemaV1InferOutput,
-} from "@get-bb/plugin-sdk/app";
+  type ThreadContextCardProps,
+  type ThreadInfoProps,
+  Icon,
+  InfoList,
+  InfoListRow,
+  InfoSection,
+  ThreadContextCardRow,
+  useExperiment,
+} from "@get-bb/plugin/experimental-ui";
+import { Navigate } from "@get-bb/plugin";
+import type { Client } from "@get-bb/plugin";
+import { useEvent, useService } from "@get-bb/plugin/app";
 import { Switch } from "@/components/ui/switch";
-import type { rpcContract } from "./server.js";
+import { McpGateway } from "./contract.js";
 
-type Contract = typeof rpcContract;
-type ThreadAccess = StandardSchemaV1InferOutput<
-  Contract["access.thread"]["output"]
->;
+type Contract = Client<typeof McpGateway, "app">;
+type ThreadAccess = Awaited<ReturnType<Contract["accessThread"]>>;
 type Entry = ThreadAccess["connections"][number];
-type Probe = StandardSchemaV1InferOutput<
-  Contract["connections.test"]["output"]
->;
+type Probe = Awaited<ReturnType<Contract["connectionsTest"]>>;
 
 const EXPERIMENT = "mcpGateway";
 
@@ -31,9 +26,27 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function statusWord(probe: Probe | undefined): string | null {
+function statusWord(entry: Entry, probe: Probe | undefined): string | null {
+  if (entry.credentialsRefused) return "Credentials refused";
+  if (entry.needsSignIn) return "Needs sign-in";
   if (probe === undefined || probe.ok) return null;
+  if (entry.machineNoToken) return "No token yet";
   return probe.reason === "needs_sign_in" ? "Needs sign-in" : "Can't reach";
+}
+
+function signInNote(waiting: readonly Entry[]) {
+  if (waiting.length === 0) return null;
+  const names = waiting.map((entry) => entry.name);
+  const listed =
+    names.length === 1
+      ? names[0]
+      : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+  return (
+    <p className="px-2 pt-1 text-xs text-muted-foreground">
+      {listed} {names.length === 1 ? "needs" : "need"} a sign-in. Sign in from
+      Manage, or when an agent asks.
+    </p>
+  );
 }
 
 type Place = "card" | "info";
@@ -48,7 +61,7 @@ interface ThreadConnectionsState {
 }
 
 function useThreadConnections(threadId: string): ThreadConnectionsState | null {
-  const rpc = useRpc<Contract>();
+  const rpc = useService(McpGateway);
   const [access, setAccess] = useState<ThreadAccess | null>(null);
   const [probes, setProbes] = useState<Record<string, Probe>>({});
   const [busy, setBusy] = useState<string | null>(null);
@@ -59,9 +72,9 @@ function useThreadConnections(threadId: string): ThreadConnectionsState | null {
   const probe = useCallback(
     (entries: readonly Entry[]): void => {
       for (const entry of entries) {
-        if (!entry.on) continue;
+        if (!entry.on || entry.command !== null) continue;
         rpc
-          .call("connections.test", { connection: entry.id })
+          .connectionsTest({ connection: entry.id })
           .then((result) =>
             setProbes((known) => ({ ...known, [entry.id]: result })),
           )
@@ -73,7 +86,7 @@ function useThreadConnections(threadId: string): ThreadConnectionsState | null {
 
   const load = useCallback((): void => {
     rpc
-      .call("access.thread", { threadId })
+      .accessThread({ threadId })
       .then((next) => {
         setAccess(next);
         if (probed.current) return;
@@ -85,8 +98,8 @@ function useThreadConnections(threadId: string): ThreadConnectionsState | null {
 
   useEffect(load, [load]);
 
-  useRealtime("access", load);
-  useRealtime("sign-in", () => {
+  useEvent(McpGateway, "accessChanged", load);
+  useEvent(McpGateway, "signInChanged", () => {
     load();
     if (access !== null) probe(access.connections);
   });
@@ -110,7 +123,7 @@ function useThreadConnections(threadId: string): ThreadConnectionsState | null {
           },
     );
     try {
-      await rpc.call("access.setThread", {
+      await rpc.accessSetThread({
         threadId,
         connection: entry.id,
         override: on ? "on" : "off",
@@ -152,7 +165,7 @@ function ConnectionRow({
       {entry.name}
     </span>
   );
-  const title = `${entry.name}: ${entry.url}`;
+  const title = `${entry.name}: ${entry.command ?? entry.url}`;
   const toggle = (
     <Switch
       size="sm"
@@ -205,10 +218,14 @@ function ThreadConnections({
   threadId: string;
   place: Place;
 }) {
-  const navigate = useBbNavigate();
+  const navigate = useService(Navigate);
   const state = useThreadConnections(threadId);
   if (state === null || state.connections.length === 0) return null;
   const { connections, count, probes, busy, error, flip } = state;
+  const waiting = connections.filter(
+    (entry) =>
+      entry.on && statusWord(entry, probes[entry.id]) === "Needs sign-in",
+  );
 
   return (
     <InfoSection
@@ -218,7 +235,7 @@ function ThreadConnections({
         <button
           type="button"
           className="rounded-sm px-1 text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-          onClick={() => navigate.experimental_toSettings()}
+          onClick={() => navigate.toSettings()}
         >
           Manage
         </button>
@@ -232,12 +249,13 @@ function ThreadConnections({
           <ConnectionRow
             place={place}
             entry={entry}
-            word={entry.on ? statusWord(probes[entry.id]) : null}
+            word={entry.on ? statusWord(entry, probes[entry.id]) : null}
             busy={busy === entry.id}
             onFlip={(on) => void flip(entry, on)}
           />
         )}
       />
+      {signInNote(waiting)}
       {error === null ? null : (
         <p className="px-2 pt-1 text-xs text-destructive" role="alert">
           {error}
@@ -254,19 +272,15 @@ function ExperimentGate({
   threadId: string;
   place: Place;
 }) {
-  const enabled = experimental_useExperiment(EXPERIMENT);
+  const enabled = useExperiment(EXPERIMENT);
   if (!enabled) return null;
   return <ThreadConnections key={threadId} threadId={threadId} place={place} />;
 }
 
-export function ThreadConnectionsSection({
-  threadId,
-}: ExperimentalThreadContextCardProps) {
+export function ThreadConnectionsSection({ threadId }: ThreadContextCardProps) {
   return <ExperimentGate threadId={threadId} place="card" />;
 }
 
-export function ThreadConnectionsInfoSection({
-  threadId,
-}: ExperimentalThreadInfoProps) {
+export function ThreadConnectionsInfoSection({ threadId }: ThreadInfoProps) {
   return <ExperimentGate threadId={threadId} place="info" />;
 }

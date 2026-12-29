@@ -1,10 +1,9 @@
+import { Shell } from "@get-bb/plugin";
+import { definePlugin } from "@get-bb/plugin/app";
+import { Icon } from "@get-bb/plugin/experimental-ui";
+import type { FileOpenerProps } from "@get-bb/plugin/ui";
 import { useEffect, useMemo, useState } from "react";
 import { ActivityMotion } from "@/components/ui/activity-motion";
-import {
-  definePluginApp,
-  experimental_Icon as Icon,
-  type PluginFileOpenerProps,
-} from "@get-bb/plugin-sdk/app";
 import { loadPdfBlob, resolvePdfUrl } from "./pdf-source.js";
 
 type PreviewState =
@@ -12,7 +11,7 @@ type PreviewState =
   | { status: "ready"; frameLoaded: boolean; url: string }
   | { status: "error"; message: string };
 
-function PdfFileOpener({ path, source, Original }: PluginFileOpenerProps) {
+function PdfFileOpener({ path, source, Original }: FileOpenerProps) {
   const [reloadNonce, setReloadNonce] = useState(0);
   const [state, setState] = useState<PreviewState>({ status: "loading" });
   const url = useMemo(
@@ -21,7 +20,7 @@ function PdfFileOpener({ path, source, Original }: PluginFileOpenerProps) {
     [
       path,
       source.environmentId,
-      source.experimental_hostId,
+      source.hostId,
       source.kind,
       source.projectId,
       source.threadId,
@@ -133,11 +132,14 @@ function PdfFileOpener({ path, source, Original }: PluginFileOpenerProps) {
   );
 }
 
-export default definePluginApp((app) => {
-  app.slots.fileOpener({
-    id: "pdf",
-    title: "PDF viewer",
-    extensions: ["pdf"],
-    component: PdfFileOpener,
-  });
+export default definePlugin({
+  inject: [Shell],
+  apply(ctx) {
+    ctx.shell.fileOpener.add({
+      id: "pdf",
+      title: "PDF viewer",
+      extensions: ["pdf"],
+      component: PdfFileOpener,
+    });
+  },
 });

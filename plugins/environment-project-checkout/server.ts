@@ -1,16 +1,17 @@
 import { setTimeout as delay } from "node:timers/promises";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { Environments, Threads } from "@get-bb/plugin";
+import { EnvironmentProviders } from "@get-bb/plugin/experimental";
+import { definePlugin, type ServerContext } from "@get-bb/plugin/server";
 import type {
-  PluginEnvironmentProviderCreateContext,
-  PluginEnvironmentProviderCreateResult,
-  PluginEnvironmentProviderProgress,
-} from "@get-bb/plugin-sdk/environment-provider";
+  EnvironmentProviderCreateContext,
+  EnvironmentProviderCreateResult,
+  EnvironmentProviderProgress,
+} from "@get-bb/plugin/experimental";
 import { reportHostProgress } from "bb-environment-provider-host/progress";
 import { z } from "zod";
 import {
   checkoutBranchSelectionSchema,
-  checkoutHostContract,
-  checkoutHostSignals,
+  ProjectCheckout,
   type CheckoutBranch,
   type CheckoutBranchSelection,
 } from "./contract.js";
@@ -37,7 +38,7 @@ export const checkoutInputsSchema = z.object({
 });
 
 type CheckoutOperation = Pick<
-  PluginEnvironmentProviderCreateContext<{ projectCheckout: true }, undefined>,
+  EnvironmentProviderCreateContext<{ projectCheckout: true }, undefined>,
   "attempt" | "host" | "pathKey" | "projectCheckout" | "report" | "signal"
 >;
 
@@ -45,26 +46,30 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export default async function checkoutPlugin(bb: BbPluginApi): Promise<void> {
-  const host = bb.hosts.experimental_client({
-    contract: checkoutHostContract,
-    experimental_signals: checkoutHostSignals,
-  });
-  const reports = new Map<string, PluginEnvironmentProviderProgress>();
+const inject = [
+  EnvironmentProviders,
+  Environments,
+  ProjectCheckout,
+  Threads,
+] as const;
+export default definePlugin({ inject, apply: checkoutPlugin });
 
-  host.experimental_onSignal("progress", (event) => {
-    const report = reports.get(event.payload.operationId);
-    if (report !== undefined) reportHostProgress(report, event.payload);
+function checkoutPlugin(ctx: ServerContext<typeof inject>) {
+  const checkouts = ctx.environmentProjectCheckoutCheckout;
+  const reports = new Map<string, EnvironmentProviderProgress>();
+
+  ctx.on("environment-project-checkout/checkout/progress", (progress) => {
+    const report = reports.get(progress.operationId);
+    if (report !== undefined) reportHostProgress(report, progress);
   });
 
   async function listEnvironmentsAtPath(args: {
     hostId: string;
     path: string;
   }) {
-    const environments: Awaited<ReturnType<typeof bb.sdk.environments.list>> =
-      [];
+    const environments: Awaited<ReturnType<typeof ctx.environments.list>> = [];
     for (let offset = 0; ; offset += LIST_PAGE_SIZE) {
-      const page = await bb.sdk.environments.list({
+      const page = await ctx.environments.list({
         hostId: args.hostId,
         path: args.path,
         limit: LIST_PAGE_SIZE,
@@ -81,7 +86,7 @@ export default async function checkoutPlugin(bb: BbPluginApi): Promise<void> {
   }): Promise<boolean> {
     for (const row of await listEnvironmentsAtPath(args)) {
       for (let offset = 0; ; offset += LIST_PAGE_SIZE) {
-        const threads = await bb.sdk.threads.list({
+        const threads = await ctx.threads.list({
           environmentId: row.id,
           archived: false,
           limit: LIST_PAGE_SIZE,
@@ -103,11 +108,9 @@ export default async function checkoutPlugin(bb: BbPluginApi): Promise<void> {
   }): Promise<string | null> {
     let inspection;
     try {
-      inspection = await host.call(
-        "inspectCheckout",
-        { path: args.path },
-        { hostId: args.hostId },
-      );
+      inspection = await checkouts.inspectCheckout(args.hostId, {
+        path: args.path,
+      });
     } catch {
       return null;
     }
@@ -165,16 +168,15 @@ export default async function checkoutPlugin(bb: BbPluginApi): Promise<void> {
       branch: CheckoutBranch | null;
       mergeBaseBranch?: string | null;
     },
-  ): Promise<PluginEnvironmentProviderCreateResult> {
-    const hostId = context.host.id;
+  ): Promise<EnvironmentProviderCreateResult> {
     const { path, branch, mergeBaseBranch } = target;
     const operationId = `${context.pathKey}#${context.attempt}`;
     reports.set(operationId, context.report);
     try {
-      const result = await host.call(
-        "attach",
+      const result = await checkouts.attach(
+        context.host.id,
         { operationId, path, branch },
-        { hostId, signal: context.signal, timeoutMs: ATTACH_TIMEOUT_MS },
+        { signal: context.signal, timeoutMs: ATTACH_TIMEOUT_MS },
       );
       if (result.status === "failed") {
         return { status: "failed", message: result.message };
@@ -197,7 +199,7 @@ export default async function checkoutPlugin(bb: BbPluginApi): Promise<void> {
     }
   }
 
-  bb.experimental_environments.register({
+  ctx.environmentProviders.register({
     apiVersion: 2,
     id: PROJECT_CHECKOUT_ENVIRONMENT_PROVIDER_ID,
     displayName: "Project checkout",

@@ -2,17 +2,20 @@ import { randomBytes } from "node:crypto";
 import { ProtocolErrorCode } from "@modelcontextprotocol/client";
 import type { ElicitRequest, ElicitResult } from "@modelcontextprotocol/client";
 import { afterEach, describe, expect, it } from "vitest";
+import { z } from "zod";
 import { NeedsSignInError } from "../oauth/errors.js";
 import { createSecretBox } from "../secrets.js";
 import { createGateway } from "./gateway.js";
 import type { View } from "./gateway.js";
 import {
   ANONYMOUS,
+  collectGarbage,
   createTestRig,
   firstText,
   modernRequest,
 } from "../testing/harness.js";
 import type { TestRig } from "../testing/harness.js";
+import { TRACE_META_KEY } from "../testing/fake-server.js";
 
 let rig: TestRig | null = null;
 afterEach(async () => {
@@ -21,6 +24,9 @@ afterEach(async () => {
 });
 
 const ERAS = ["modern", "legacy"] as const;
+const sentMetaSchema = z.object({
+  params: z.object({ _meta: z.record(z.string(), z.unknown()) }),
+});
 const VIEWS: { label: string; view: View; tool: (name: string) => string }[] = [
   {
     label: "aggregate",
@@ -59,6 +65,30 @@ describe.each(
         arguments: { text: "hi" },
       });
       expect(firstText(result)).toBe(`echo(${server}): hi`);
+    });
+
+    it("passes the client's own _meta to the server and back, and keeps each hop's reserved keys its own", async () => {
+      rig = createTestRig({ servers: { fake: server } });
+      const client = await rig.connect({ era: clientEra, view });
+      const traceparent =
+        "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+      const result = await client.callTool({
+        name: tool("echo"),
+        arguments: { text: "hi" },
+        _meta: {
+          [TRACE_META_KEY]: "t-1",
+          traceparent,
+          "io.modelcontextprotocol/clientInfo": { name: "x", version: "1" },
+        },
+      });
+      const call = rig.servers.fake?.received.find(
+        (request) => request.rpcMethod === "tools/call",
+      );
+      const sent = sentMetaSchema.parse(call?.body).params._meta;
+      expect(sent).toMatchObject({ [TRACE_META_KEY]: "t-1", traceparent });
+      expect(JSON.stringify(sent)).not.toContain('"name":"x"');
+      expect(result._meta?.[TRACE_META_KEY]).toBe("t-1");
+      expect(JSON.stringify(result._meta)).not.toContain("impostor");
     });
 
     it("carries a server's question to the client and the answer back", async () => {
@@ -105,12 +135,16 @@ describe.each(
         { name: tool("slow_count"), arguments: { steps: 50, delayMs: 20 } },
         { signal: abort.signal },
       );
-      setTimeout(() => abort.abort(), 50);
+      await expect
+        .poll(() => rig?.servers.fake?.started, { timeout: 10_000 })
+        .toEqual(["slow_count", "slow_count"]);
+      await collectGarbage();
+      abort.abort();
       await expect(cancelled).rejects.toThrow();
       await expect
-        .poll(() => rig?.servers.fake?.cancelled)
+        .poll(() => rig?.servers.fake?.cancelled, { timeout: 10_000 })
         .toEqual(["slow_count"]);
-    });
+    }, 30_000);
   },
 );
 
@@ -207,6 +241,77 @@ describe("the aggregate view", () => {
       ),
     ).toBe("extra tool ran");
   });
+
+  it("hears a legacy server that tells only the session whose call changed its tools", async () => {
+    rig = createTestRig({ servers: { fake: "legacy" } });
+    let modernChanges = 0;
+    const modern = await rig.connect({
+      era: "modern",
+      view: { kind: "aggregate" },
+      onToolsChanged: () => {
+        modernChanges += 1;
+      },
+    });
+    const legacy = await rig.connect({
+      era: "legacy",
+      view: { kind: "aggregate" },
+    });
+    expect(
+      (await modern.listTools()).tools.map((entry) => entry.name),
+    ).not.toContain("fake__extra_tool");
+    await legacy.callTool({ name: "fake__echo", arguments: { text: "hi" } });
+    rig.servers.fake?.setExtraTool(true, "last-caller");
+    await expect.poll(() => modernChanges).toBe(1);
+    expect(
+      (await modern.listTools()).tools.map((entry) => entry.name),
+    ).toContain("fake__extra_tool");
+  });
+
+  it("announces a change that several upstream sessions report once, without listing again on its own", async () => {
+    let announced = 0;
+    rig = createTestRig({
+      servers: { fake: "legacy" },
+      gateway: {
+        onCatalogChanged: (kind) => {
+          if (kind === "tools") announced += 1;
+        },
+      },
+    });
+    let changes = 0;
+    const watcher = await rig.connect({
+      era: "legacy",
+      view: { kind: "aggregate" },
+      onToolsChanged: () => {
+        changes += 1;
+      },
+    });
+    await watcher.listTools();
+    for (const tokenId of ["alice", "bob"]) {
+      const caller = await rig.connect({
+        era: "legacy",
+        view: { kind: "aggregate" },
+        principal: { ...ANONYMOUS, tokenId },
+      });
+      await caller.callTool({ name: "fake__echo", arguments: { text: "hi" } });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const listsBefore = rig.servers.fake?.received.filter(
+      (request) => request.rpcMethod === "tools/list",
+    ).length;
+    rig.servers.fake?.setExtraTool(true);
+    await expect.poll(() => changes).toBe(1);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(changes).toBe(1);
+    expect(announced).toBe(1);
+    expect(
+      rig.servers.fake?.received.filter(
+        (request) => request.rpcMethod === "tools/list",
+      ).length,
+    ).toBe((listsBefore ?? 0) + 1);
+    expect(
+      (await watcher.listTools()).tools.map((entry) => entry.name),
+    ).toContain("fake__extra_tool");
+  });
 });
 
 describe("one connection as it is", () => {
@@ -223,7 +328,7 @@ describe("one connection as it is", () => {
     expect(read.contents[0]).toMatchObject({ text: "hello from fake" });
     expect(
       (await client.listPrompts()).prompts.map((entry) => entry.name),
-    ).toEqual(["greet"]);
+    ).toEqual(["greet", "quote"]);
     const prompt = await client.getPrompt({
       name: "greet",
       arguments: { who: "Ada" },
@@ -276,6 +381,7 @@ describe("one connection as it is", () => {
       log: () => undefined,
       fetch: () =>
         Promise.reject(new Error("connect ECONNREFUSED 127.0.0.1:9")),
+      resolve: async () => ["127.0.0.1"],
     });
 
     const postModern = (slug: string): Promise<Response> =>
@@ -504,6 +610,31 @@ describe("who answers a server's question", () => {
 });
 
 describe("calls from inside bb", () => {
+  it("keeps promise context overhead flat as legacy callers leave", async () => {
+    const promiseStoreCount = () =>
+      Object.getOwnPropertySymbols(Promise.resolve()).filter(
+        (key) => key.description === "kResourceStore",
+      ).length;
+    rig = createTestRig({ servers: { fake: "legacy" } });
+    const { gateway } = rig;
+    async function callAndClose(tokenId: string) {
+      const result = await gateway.callTool({
+        name: "fake__echo",
+        arguments: { text: "hi" },
+        principal: { ...ANONYMOUS, tokenId },
+        signal: new AbortController().signal,
+      });
+      expect(firstText(result)).toBe("echo(legacy): hi");
+      await gateway.endToken(tokenId);
+    }
+
+    await callAndClose("warmup");
+    const baseline = promiseStoreCount();
+    await callAndClose("first");
+    await callAndClose("second");
+    expect(promiseStoreCount()).toBe(baseline);
+  });
+
   it("lists and calls tools without an MCP client", async () => {
     rig = createTestRig({
       servers: { fake: "legacy" },
@@ -552,7 +683,7 @@ describe("calls from inside bb", () => {
     const legacy = await rig.gateway.probe(
       target("fake", rig.servers.fake?.url ?? ""),
     );
-    expect(legacy).toMatchObject({ ok: true, era: "legacy", toolCount: 5 });
+    expect(legacy).toMatchObject({ ok: true, era: "legacy", toolCount: 6 });
     const modern = await rig.gateway.probe(
       target("other", rig.servers.other?.url ?? ""),
     );
@@ -600,7 +731,7 @@ describe("calls from inside bb", () => {
       ok: true,
       era: "modern",
       server: { name: "fake.test", version: "unknown" },
-      toolCount: 5,
+      toolCount: 6,
     });
   });
 });

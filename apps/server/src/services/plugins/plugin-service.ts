@@ -1,3 +1,12 @@
+import type {
+  PluginServiceCallRequest,
+  PluginServiceInfo,
+} from "@bb/server-contract";
+import {
+  serviceOwner,
+  wireSubject,
+} from "@get-bb/plugin-sdk/internal/graph-contract";
+import { machineRelay } from "./service-graph.js";
 import {
   capturePluginUse,
   forgetPluginRecommendation,
@@ -19,6 +28,7 @@ import {
   derivePluginId,
   formatPluginThemeId,
   parsePersistedPluginMetadata,
+  requiredPluginReason,
   type DeclaredCodeTheme,
   type JsonObject,
   type JsonValue,
@@ -26,6 +36,7 @@ import {
   type SystemChangeKind,
   type ThreadEventItemPresentation,
   type ToolCallResponse,
+  type DynamicToolNamespace,
 } from "@bb/domain";
 import {
   type ExperimentalPluginWebSocketContext,
@@ -42,6 +53,8 @@ import {
   pluginCliFailureResult,
   normalizePluginAgentConfiguration,
   normalizePluginMcpServers,
+  normalizePluginSourceTools,
+  type NormalizedPluginToolSource,
   normalizeRpcJsonResult,
   readPluginRpcRefusal,
   RESERVED_AGENT_TOOL_NAMES,
@@ -356,7 +369,7 @@ export interface PluginService {
   ): Promise<PluginEnabledOutcome | undefined>;
   reload(id?: string): Promise<PluginReloadOutcome>;
   /**
-   * Reload each running plugin whose factory read an experiment that no
+   * Reload each plugin whose entry names an experiment, or read one, that no
    * longer has the value it was given.
    */
   experimentsChanged(): Promise<void>;
@@ -443,6 +456,11 @@ export interface PluginService {
   ): PluginWireLookup<PluginWebSocketRouteRecord>;
   discoverRpc(query: PluginRpcDiscoveryQuery): PublishedPluginRpcMethod[];
   getRpcHandler(id: string, method: string): PluginWireLookup<PluginRpcHandler>;
+  listServices(): PluginServiceInfo[];
+  serviceRequest(
+    call: PluginServiceCallRequest,
+  ): { method: string; input: unknown } | { problem: string };
+  useProvider(service: string, pluginId: string | null): Promise<string | null>;
   /**
    * The caller of a plugin rpc request: a plugin when `token` is the live
    * per-load token its `bb.sdk.plugins.callRpc` attaches, the client when no
@@ -494,7 +512,9 @@ export interface PluginService {
     argv: string[],
     ctx: PluginCliContext,
   ): Promise<PluginCliExecutionResult>;
-  listSkillRootContributions(): PluginSkillRootContribution[];
+  listSkillRootContributions(
+    scope?: "all" | "agent-configuration",
+  ): PluginSkillRootContribution[];
   listAgentTools(): PluginAgentToolContribution[];
   resolveAgentConfiguration(args: {
     context: Omit<PluginAgentConfigurationContext, "pluginMetadata">;
@@ -512,8 +532,11 @@ export interface PluginService {
     context: ExperimentalPluginProviderEnvHealthContext;
   }): Promise<PluginResolvedProviderEnvHealth | null>;
   listInstructionContributions(): PluginInstructionContribution[];
+  /** A registered tool by name, or else the tool a plugin's tool source last
+   * listed under that name for `threadId`. */
   findAgentTool(
     name: string,
+    threadId?: string,
   ): { pluginId: string; record: PluginAgentToolRecord } | undefined;
   invokeAgentTool(args: {
     pluginId: string;
@@ -553,6 +576,11 @@ const DEFAULT_PROVIDER_ENV_RESOLVE_TIMEOUT_MS = 5_000;
 const DEFAULT_STABILIZATION_WINDOW_MS = 30_000;
 const DEFAULT_ARTIFACT_RETENTION_MS = 7 * 24 * 60 * 60_000;
 const SCHEDULE_SWEEP_BATCH_SIZE = 100;
+const SOURCE_ROUTE_THREADS_MAX = 1024;
+
+function compareCodePoints(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
 
 class PluginRpcBoundaryError extends Error {
   constructor(readonly rpcError: PluginRpcError) {
@@ -762,6 +790,14 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
     buildQueuedMessageEventEmitter,
     emitThreadEvent,
     getStatus,
+    describeContext,
+    restartsFor,
+    describeServices,
+    outdatedExperiments,
+    serviceRequest,
+    serviceProvider,
+    settingDescriptors,
+    useProvider,
     handlerStats,
     handleUncaughtException,
     hungServices,
@@ -809,6 +845,7 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
     ),
     machineEnrollments: deps.machineEnrollments ?? null,
     settingsChanged: notifyPluginsChanged,
+    syncCliSkill,
   });
 
   let managedValidateInstallDir!: (
@@ -986,6 +1023,46 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
       metadataByPluginId.set(row.pluginId, metadata ?? {});
     }
     return metadataByPluginId;
+  }
+
+  const sourceRecords = new WeakMap<
+    PluginAgentToolRecord,
+    NormalizedPluginToolSource
+  >();
+  const sourceRoutesByThread = new Map<
+    string,
+    Map<string, { pluginId: string; record: PluginAgentToolRecord }>
+  >();
+
+  function setSourceRoutes(
+    threadId: string,
+    routes: Map<string, { pluginId: string; record: PluginAgentToolRecord }>,
+  ): void {
+    sourceRoutesByThread.delete(threadId);
+    if (routes.size === 0) return;
+    sourceRoutesByThread.set(threadId, routes);
+    if (sourceRoutesByThread.size > SOURCE_ROUTE_THREADS_MAX) {
+      const oldest = sourceRoutesByThread.keys().next().value;
+      if (oldest !== undefined) sourceRoutesByThread.delete(oldest);
+    }
+  }
+
+  function sourceToolRecord(
+    source: NormalizedPluginToolSource,
+    tool: { name: string; description: string; inputSchema: unknown },
+  ): PluginAgentToolRecord {
+    const record: PluginAgentToolRecord = {
+      name: tool.name,
+      description: tool.description,
+      presentation: source.presentation,
+      instructions: null,
+      alwaysListed: false,
+      inputSchema: tool.inputSchema,
+      parse: (input) => ({ ok: true, value: input }),
+      execute: (params, ctx) => source.execute(tool.name, params, ctx),
+    };
+    sourceRecords.set(record, source);
+    return record;
   }
 
   function collectAgentTools(): Array<{
@@ -1187,9 +1264,7 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
       iconUrl: brandingSet?.compactIcon?.url ?? null,
       status: runtime.status,
       statusDetail: runtime.detail,
-      hasSettings:
-        loadedPlugin !== undefined &&
-        Object.keys(loadedPlugin.handle.settings.descriptors).length > 0,
+      hasSettings: Object.keys(settingDescriptors(row.id) ?? {}).length > 0,
       app: appBundles.get(row.id)?.state ?? { hasApp: false, bundle: null },
       logoUrl: brandingSet?.logo?.url ?? null,
       logoDarkUrl: brandingSet?.logoDark?.url ?? null,
@@ -1222,6 +1297,7 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
       const stats = handlerStats.get(row.id);
       const loadedPlugin = loaded.get(row.id);
       const cliRegistration = loadedPlugin?.handle.cli.registration;
+      const context = describeContext(row.id);
       const manifest =
         loadedPlugin?.manifest ?? identities.get(row.id)?.manifest;
       const catalogMetadata = catalogData.metadataByPluginId.get(row.id) ?? {
@@ -1252,6 +1328,7 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
         handlerStats: stats
           ? { ...stats }
           : { count: 0, totalMs: 0, maxMs: 0, errorCount: 0 },
+        ...(context ? { context } : {}),
         services: (loadedPlugin?.services ?? []).map((service) => ({
           name: service.record.name,
           state: service.state,
@@ -2030,7 +2107,13 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
           return { problem };
         };
 
-        if (getInstalledPlugin(deps.db, id) === undefined) return undefined;
+        const installed = getInstalledPlugin(deps.db, id);
+        if (installed === undefined) return undefined;
+        const refusal = enabled ? null : requiredPluginReason(installed);
+        if (refusal !== null) {
+          const plugin = list().find((p) => p.id === id);
+          return plugin && { ok: false, error: refusal, plugin };
+        }
         const applied = await applyEnabled(id, enabled);
         if (applied === null) return undefined;
         if (!enabled) forgetPluginRecommendation(deps.db, id);
@@ -2107,14 +2190,18 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
     },
 
     async experimentsChanged() {
-      const stale = [...loaded]
-        .filter(([, plugin]) =>
-          [...plugin.handle.experimentsRead].some(
-            ([key, value]) => experimentValue(deps.db, key) !== value,
-          ),
-        )
-        .map(([id]) => id)
-        .sort((a, b) => a.localeCompare(b));
+      const stale = [
+        ...new Set([
+          ...[...loaded]
+            .filter(([, plugin]) =>
+              [...plugin.handle.experimentsRead].some(
+                ([key, value]) => experimentValue(deps.db, key) !== value,
+              ),
+            )
+            .map(([id]) => id),
+          ...outdatedExperiments(),
+        ]),
+      ].sort((a, b) => a.localeCompare(b));
       if (stale.length === 0) return;
       await withServerBridgesHeld(async () => {
         for (const id of stale) {
@@ -2271,24 +2358,25 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
     },
 
     async getSettings(id) {
-      const plugin = loaded.get(id);
-      if (!plugin) return undefined;
+      const descriptors = settingDescriptors(id);
+      if (!descriptors) return undefined;
       return buildPluginSettingsView({
         db: deps.db,
         dataDir: deps.dataDir,
         pluginId: id,
-        descriptors: plugin.handle.settings.descriptors,
+        descriptors,
       });
     },
 
     async updateSettings(id, values) {
       const plugin = loaded.get(id);
-      if (!plugin) return undefined;
+      const descriptors = settingDescriptors(id);
+      if (!descriptors) return undefined;
       const storeArgs = {
         db: deps.db,
         dataDir: deps.dataDir,
         pluginId: id,
-        descriptors: plugin.handle.settings.descriptors,
+        descriptors,
       };
       const errors = validateSettingsUpdate(storeArgs.descriptors, values);
       if (errors.length > 0) {
@@ -2299,7 +2387,7 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
       let problem: string | null = null;
       const next = await readPluginSettingsValues(storeArgs);
       if (JSON.stringify(next) !== JSON.stringify(prev)) {
-        for (const listener of plugin.handle.settings.listeners) {
+        for (const listener of plugin?.handle.settings.listeners ?? []) {
           try {
             listener(next, prev);
           } catch (error) {
@@ -2311,11 +2399,15 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
         }
         deps.onSettingsChanged?.(id);
         notifyPluginsChanged();
-        if (statuses.get(id)?.status === "needs-configuration") {
+        const applyAgain = restartsFor(
+          id,
+          Object.keys(descriptors).filter((key) => next[key] !== prev[key]),
+        );
+        if (applyAgain || statuses.get(id)?.status === "needs-configuration") {
           const row = getInstalledPlugin(deps.db, id);
           if (row) {
             problem = await withLifecycleLock(id, async () => {
-              await disposeOne(id);
+              if (!applyAgain) await disposeOne(id);
               return loadOne(row);
             });
             notifyPluginsChanged();
@@ -2374,8 +2466,24 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
     },
 
     getRpcHandler(id, method) {
-      return wireLookup(id, (plugin) => plugin.handle.rpcHandlers.get(method));
+      const service = wireSubject(method);
+      if (service === null)
+        return wireLookup(id, (plugin) =>
+          plugin.handle.rpcHandlers.get(method),
+        );
+      const provider = serviceProvider(service);
+      return wireLookup(
+        provider ?? serviceOwner(service),
+        (plugin) =>
+          plugin.handle.rpcHandlers.get(method) ??
+          (provider === undefined ? machineRelay(plugin, method) : undefined),
+      );
     },
+
+    listServices: describeServices,
+    serviceRequest,
+
+    useProvider,
 
     resolveRpcCaller,
 
@@ -2570,15 +2678,21 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
       );
     },
 
-    listSkillRootContributions() {
+    listSkillRootContributions(scope = "all") {
       return [...loaded.entries()]
         .sort(([a], [b]) => a.localeCompare(b))
-        .flatMap(([pluginId, plugin]) =>
-          plugin.manifest.skillsRootPaths.map((rootPath) => ({
+        .flatMap(([pluginId, plugin]) => {
+          if (
+            scope === "agent-configuration" &&
+            plugin.handle.agentConfigurationProvider === null
+          ) {
+            return [];
+          }
+          return plugin.manifest.skillsRootPaths.map((rootPath) => ({
             pluginId,
             rootPath,
-          })),
-        );
+          }));
+        });
     },
 
     listAgentTools() {
@@ -2602,10 +2716,20 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
       const configuringPluginIds = plugins
         .filter(({ provider }) => provider !== null)
         .map(({ pluginId }) => pluginId);
-      const metadataByPluginId = readThreadPluginMetadata(
-        context.thread.id,
-        configuringPluginIds,
-      );
+      const sourcePlugins = plugins
+        .flatMap(({ pluginId, plugin }) => {
+          const source = plugin.handle.toolSource;
+          return source === null ? [] : [{ pluginId, plugin, source }];
+        })
+        .sort((left, right) =>
+          compareCodePoints(left.pluginId, right.pluginId),
+        );
+      const metadataByPluginId = readThreadPluginMetadata(context.thread.id, [
+        ...new Set([
+          ...configuringPluginIds,
+          ...sourcePlugins.map(({ pluginId }) => pluginId),
+        ]),
+      ]);
 
       for (const { pluginId, plugin, provider } of plugins) {
         const pluginTools = allTools.filter(
@@ -2664,7 +2788,89 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
         }
       }
 
-      return { tools, selectedSkillIdsByPlugin, dynamicInstructions };
+      const takenNames = new Set([
+        ...RESERVED_AGENT_TOOL_NAMES,
+        ...allTools.map(({ record }) => record.name),
+      ]);
+      const routes = new Map<
+        string,
+        { pluginId: string; record: PluginAgentToolRecord }
+      >();
+      const toolNamespaces = new Map<string, DynamicToolNamespace>();
+      const sourceTools: PluginAgentToolContribution[] = [];
+      for (const { pluginId, plugin, source } of sourcePlugins) {
+        const outcome = await invokeWrapped(plugin, "agent tool source", () =>
+          normalizePluginSourceTools(
+            source.list({
+              ...context,
+              pluginMetadata: deepFreezePluginMetadata(
+                metadataByPluginId.get(pluginId) ?? {},
+              ),
+            }),
+          ),
+        );
+        if (!outcome.ok) continue;
+        const problems = [...outcome.value.problems];
+        const ownNamespaces = new Map<string, DynamicToolNamespace>();
+        for (const namespace of outcome.value.namespaces) {
+          if (toolNamespaces.has(namespace.name)) {
+            problems.push(
+              `tool source namespace "${namespace.name}" is left out with its tools: another plugin's source has that namespace`,
+            );
+            continue;
+          }
+          toolNamespaces.set(namespace.name, namespace);
+          ownNamespaces.set(namespace.name, namespace);
+        }
+        for (const tool of outcome.value.tools) {
+          const namespace =
+            tool.namespace === null ? null : ownNamespaces.get(tool.namespace);
+          if (namespace === undefined) continue;
+          if (takenNames.has(tool.name)) {
+            problems.push(
+              `tool source tool "${tool.name}" is left out: another tool has that name`,
+            );
+            continue;
+          }
+          takenNames.add(tool.name);
+          const record = sourceToolRecord(source, tool);
+          routes.set(tool.name, { pluginId, record });
+          const contribution = toToolContribution(pluginId, record);
+          sourceTools.push({
+            ...contribution,
+            tool: {
+              ...contribution.tool,
+              ...(namespace === null ? {} : { namespace }),
+              mcpFallback: { plugin: pluginId },
+            },
+          });
+        }
+        if (problems.length > 0) {
+          logger.warn(
+            { pluginId, threadId: context.thread.id, problems },
+            "Plugin tool source listed tools bb left out",
+          );
+        }
+      }
+      setSourceRoutes(context.thread.id, routes);
+      tools.push(
+        ...sourceTools.sort(
+          (left, right) =>
+            compareCodePoints(
+              left.tool.namespace?.name ?? "",
+              right.tool.namespace?.name ?? "",
+            ) || compareCodePoints(left.tool.name, right.tool.name),
+        ),
+      );
+
+      return {
+        tools,
+        toolNamespaces: [...toolNamespaces.values()].sort((left, right) =>
+          compareCodePoints(left.name, right.name),
+        ),
+        selectedSkillIdsByPlugin,
+        dynamicInstructions,
+      };
     },
 
     async resolveAgentMcpServers({ context }) {
@@ -2822,13 +3028,23 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
       return out;
     },
 
-    findAgentTool(name) {
-      return collectAgentTools().find((entry) => entry.record.name === name);
+    findAgentTool(name, threadId) {
+      return (
+        collectAgentTools().find((entry) => entry.record.name === name) ??
+        (threadId === undefined
+          ? undefined
+          : sourceRoutesByThread.get(threadId)?.get(name))
+      );
     },
 
     async invokeAgentTool({ pluginId, record, input, ctx }) {
       const owner = loaded.get(pluginId);
-      if (owner === undefined || !owner.handle.agentTools.includes(record)) {
+      const current =
+        owner !== undefined &&
+        (owner.handle.agentTools.includes(record) ||
+          (owner.handle.toolSource !== null &&
+            sourceRecords.get(record) === owner.handle.toolSource));
+      if (owner === undefined || !current) {
         return {
           success: false,
           contentItems: [

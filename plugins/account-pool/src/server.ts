@@ -1,18 +1,27 @@
 import {
-  retryAvailabilityContract,
-  retryAvailabilityMethod,
-  type RetryAvailability,
-} from "./retry-contract.js";
+  Background,
+  Cli,
+  Hosts,
+  Http,
+  Providers,
+  Server,
+  Storage,
+  Threads,
+} from "@get-bb/plugin";
+import { Plugins } from "@get-bb/plugin/experimental";
+import { definePlugin, type ServerContext } from "@get-bb/plugin/server";
+import { AccountPool } from "./contract.js";
+import { PoolUsage } from "./usage-contract.js";
+import { PoolRetry, type RetryAvailability } from "./retry-contract.js";
 import { modelFamily } from "./quota.js";
 import { modelFamilySchema } from "./contracts.js";
-import { registerUsageSource } from "./usage-source.js";
+import { createUsageSource } from "./usage-source.js";
 import {
   createUpstreamTransport,
   transportErrorCode,
 } from "./upstream-transport.js";
 import path from "node:path";
 import { z } from "zod";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { registerPoolCli } from "./cli.js";
 import {
   accountPoolConfigSchema,
@@ -32,19 +41,11 @@ import {
   type ParentPool,
 } from "./parent-pool.js";
 import { createHub } from "./hub.js";
-import {
-  createPluginRouteHandler,
-  pluginRouteContract,
-  pluginRouteMethod,
-} from "./plugin-route.js";
+import { createPluginRouteHandler, PoolRoute } from "./plugin-route.js";
 import { PoolOperations } from "./operations.js";
-import { accountPoolRpcContract, createRpcHandlers } from "./rpc.js";
+import { createRpcHandlers } from "./rpc.js";
 import { ClaudeOAuthLogin } from "./oauth-login.js";
 import { CodexDeviceLogin } from "./codex-device-login.js";
-import {
-  ACCOUNT_POOL_ACCOUNTS_CHANGED,
-  ACCOUNT_POOL_CONFIG_CHANGED,
-} from "./realtime.js";
 import {
   AccountStore,
   HubTokenStore,
@@ -104,20 +105,36 @@ export function helloResponse(): Response {
   return new Response(null, { status: 200 });
 }
 
+const inject = [
+  Background,
+  Cli,
+  Hosts,
+  Http,
+  Plugins,
+  Providers,
+  Server,
+  Storage,
+  Threads,
+] as const;
+const provides = [AccountPool, PoolUsage, PoolRetry, PoolRoute] as const;
+type PoolContext = ServerContext<typeof inject, typeof provides>;
+
 export function createAccountPoolPlugin(
   options: AccountPoolPluginOptions = {},
 ) {
-  return async function accountPoolPlugin(bb: BbPluginApi): Promise<void> {
+  return definePlugin({ inject, provides, apply: accountPoolPlugin });
+  async function accountPoolPlugin(ctx: PoolContext): Promise<void> {
+    const { pluginId } = ctx;
     const storedConfig = z
       .record(z.string(), z.unknown())
-      .parse((await bb.storage.kv.get("config")) ?? {});
+      .parse((await ctx.storage.kv.get("config")) ?? {});
     const hasRemovedSettings =
       "cacheMissDebug" in storedConfig || "cacheMissMinTokens" in storedConfig;
     delete storedConfig.cacheMissDebug;
     delete storedConfig.cacheMissMinTokens;
     let currentSettings = accountPoolConfigSchema.parse(storedConfig);
     if (hasRemovedSettings) {
-      await bb.storage.kv.set("config", currentSettings);
+      await ctx.storage.kv.set("config", currentSettings);
     }
     const config: AccountPoolConfigController = {
       get: () => currentSettings,
@@ -127,45 +144,36 @@ export function createAccountPoolPlugin(
           ...currentSettings,
           ...update,
         });
-        await bb.storage.kv.set("config", next);
+        await ctx.storage.kv.set("config", next);
         currentSettings = next;
-        bb.realtime.publish(ACCOUNT_POOL_CONFIG_CHANGED, {});
+        void pool.emit("configChanged", {});
         return next;
       },
     };
-    const secretDir = path.join(
-      bb.storage.experimental_directory(),
-      "accounts",
-    );
+    const secretDir = path.join(ctx.storage.directory(), "accounts");
     await moveAccountSecretFiles(
-      path.join(
-        bb.server.experimental_dataDir,
-        "plugins",
-        bb.pluginId,
-        "secrets",
-        "accounts",
-      ),
+      path.join(ctx.server.dataDir, "plugins", pluginId, "secrets", "accounts"),
       secretDir,
     );
-    const accounts = new AccountStore(bb.storage.kv, secretDir);
+    const accounts = new AccountStore(ctx.storage.kv, secretDir);
     await accounts.initialize();
     const now = options.now ?? Date.now;
     const hubTokens = new HubTokenStore(secretDir, now);
     await hubTokens.initialize();
-    const enrolledHosts = await bb.sdk.hosts.list();
+    const enrolledHosts = await ctx.hosts.list();
     await hubTokens.prune(enrolledHosts.map((host) => host.id));
-    const installedPlugins = await bb.sdk.plugins.list();
+    const installedPlugins = await ctx.plugins.list();
     await hubTokens.prunePlugins(
       installedPlugins.plugins.map((plugin) => plugin.id),
     );
-    const routing = new RoutingStore(bb.storage.kv, now);
+    const routing = new RoutingStore(ctx.storage.kv, now);
     const parentPool = readParentPool(options.env ?? process.env);
     const proxyingParent = (): ParentPool | null =>
       parentPool !== null && currentSettings.parentMode === "proxy"
         ? parentPool
         : null;
-    const db = bb.storage.database();
-    bb.storage.migrate(db, QUOTA_MIGRATIONS);
+    const db = ctx.storage.sqlite();
+    ctx.storage.migrate(db, QUOTA_MIGRATIONS);
     const quotas = new QuotaStore(db);
     const transport =
       options.fetch === undefined ? createUpstreamTransport() : null;
@@ -187,19 +195,18 @@ export function createAccountPoolPlugin(
       maxAffinityBindings: options.maxAffinityBindings,
       getParentRoute: proxyingParent,
       onUpstreamError: (provider, error) =>
-        bb.log.warn(
+        ctx.log.warn(
           `Account Pooler ${provider} transport failed: ${transportErrorCode(error)}.`,
         ),
-      onAccountsChanged: () =>
-        bb.realtime.publish(ACCOUNT_POOL_ACCOUNTS_CHANGED, {}),
+      onAccountsChanged: () => void pool.emit("accountsChanged", {}),
       onOAuthRefresh: (provider, accountId, outcome, detail) => {
         const message = `Account Pooler ${provider} account ${accountId} OAuth refresh ${outcome}: ${detail}`;
-        if (outcome === "succeeded") bb.log.info(message);
-        else bb.log.warn(message);
+        if (outcome === "succeeded") ctx.log.info(message);
+        else ctx.log.warn(message);
       },
     });
     if (transport !== null) {
-      bb.onDispose(async () => {
+      ctx.effect(() => async () => {
         await hub.stop();
         await transport.destroy();
       });
@@ -215,7 +222,7 @@ export function createAccountPoolPlugin(
               ? {}
               : { ttlMs: options.availabilityTtlMs }),
             onError: (error) =>
-              bb.log.warn(
+              ctx.log.warn(
                 `Account Pooler could not read parent availability: ${error instanceof Error ? error.message : String(error)}.`,
               ),
           });
@@ -233,11 +240,10 @@ export function createAccountPoolPlugin(
       hub,
       hubTokens,
       routing,
-      () => bb.sdk.hosts.list(),
-      async (hostId) =>
-        (await bb.sdk.system.providerStates({ hostId })).providers,
+      () => ctx.hosts.list(),
+      async (hostId) => (await ctx.providers.states({ hostId })).providers,
       now,
-      () => bb.realtime.publish(ACCOUNT_POOL_ACCOUNTS_CHANGED, {}),
+      () => void pool.emit("accountsChanged", {}),
       (accountId) => hub.refreshUsage(accountId, true),
       parentStatus,
     );
@@ -262,9 +268,14 @@ export function createAccountPoolPlugin(
         operations.addCodexOAuth(authenticated, target),
     });
     if ((await accounts.list()).every((account) => !account.enabled)) {
-      bb.status.needsConfiguration(
-        "Add and enable a Claude or Codex account with `bb pool account add`.",
-      );
+      ctx.background.service("accounts", () => {
+        throw Object.assign(
+          new Error(
+            "Add and enable a Claude or Codex account with `bb pool account add`.",
+          ),
+          { name: "NeedsConfigurationError" },
+        );
+      });
     }
     const routedProviderSchema = z.enum(["claude", "codex"]);
     const failedRequestSchema = z.object({
@@ -276,11 +287,10 @@ export function createAccountPoolPlugin(
       requestId: string;
     }): Promise<RetryAvailability> => {
       const provider = routedProviderSchema.safeParse(
-        await bb.storage.kv.get(`retry-route:${input.threadId}`),
+        await ctx.storage.kv.get(`retry-route:${input.threadId}`),
       );
       if (!provider.success) return { kind: "not-routed" };
-      const events = await bb.sdk.threads.events.list({
-        threadId: input.threadId,
+      const events = await ctx.threads.events.list(input.threadId, {
         types: ["client/turn/requested"],
         order: "desc",
         limit: "1",
@@ -293,21 +303,13 @@ export function createAccountPoolPlugin(
         modelFamily(request.data.execution.model),
       );
     };
-    bb.rpc.register(
-      retryAvailabilityContract,
-      { [retryAvailabilityMethod]: retryAvailability },
-      {
-        experimental_discoverable: true,
-        experimental_description:
-          "Account Pooler retry availability for routed failed turns.",
-      },
-    );
-    registerUsageSource(bb, hub, now);
-    bb.rpc.register(
-      accountPoolRpcContract,
+    ctx.provide(PoolRetry, { availability: retryAvailability });
+    ctx.provide(PoolUsage, createUsageSource(hub, now));
+    const pool = ctx.provide(
+      AccountPool,
       createRpcHandlers(operations, login, codexLogin, config),
     );
-    registerPoolCli(bb, operations, login, codexLogin, config);
+    registerPoolCli(ctx.cli, operations, login, codexLogin, config);
     const canServe = async (provider: PoolProvider): Promise<boolean> => {
       if (!(await operations.isRoutingEnabled(provider))) return false;
       if (proxyingParent() !== null && availability !== null) {
@@ -315,22 +317,14 @@ export function createAccountPoolPlugin(
       }
       return operations.hasUsableEnabledAccount(provider);
     };
-    bb.rpc.register(
-      pluginRouteContract,
-      {
-        [pluginRouteMethod]: createPluginRouteHandler({
-          canServe,
-          baseUrl: (provider) =>
-            `${bb.server.loopbackBaseUrl}${HUB_BASE_PATH}${PLUGIN_ROUTE_PATH[provider]}`,
-          tokenFor: (principal) => hubTokens.forHost(principal),
-        }),
-      },
-      {
-        experimental_discoverable: true,
-        experimental_description:
-          "Account Pooler routes for plugins that call a provider's model API from inside the bb server.",
-      },
-    );
+    ctx.provide(PoolRoute, {
+      route: createPluginRouteHandler({
+        canServe,
+        baseUrl: (provider) =>
+          `${ctx.server.loopbackBaseUrl}${HUB_BASE_PATH}${PLUGIN_ROUTE_PATH[provider]}`,
+        tokenFor: (principal) => hubTokens.forHost(principal),
+      }),
+    });
     const markerEntries = (token: string): PoolEnvEntry[] => [
       {
         name: PARENT_URL_ENV,
@@ -364,7 +358,7 @@ export function createAccountPoolPlugin(
         if (!bypassed && (await canServe(provider))) {
           const token = await hubTokens.forHost(context.hostId);
           if (threadId !== null) {
-            await bb.storage.kv.set(`retry-route:${threadId}`, provider);
+            await ctx.storage.kv.set(`retry-route:${threadId}`, provider);
             if (provider === "claude") {
               await routing.recordRouted(threadId, context.hostId);
             }
@@ -372,7 +366,7 @@ export function createAccountPoolPlugin(
           return [...(await serving(token)), ...markerEntries(token)];
         }
         if (threadId !== null) {
-          await bb.storage.kv.delete(`retry-route:${threadId}`);
+          await ctx.storage.kv.delete(`retry-route:${threadId}`);
         }
         return parentPool === null ? [] : neutralized(provider);
       };
@@ -399,8 +393,8 @@ export function createAccountPoolPlugin(
                 : "Credentials are proxied to the parent bb server's Account Pooler.",
           }
         : null;
-    bb.providers.experimental_contributeEnv(
-      "claude-code",
+    ctx.on(
+      "providers/environment",
       contributeFor("claude", async (token) => [
         {
           name: "ANTHROPIC_BASE_URL",
@@ -449,12 +443,13 @@ export function createAccountPoolPlugin(
         },
         ...(await subscriptionCacheEntries()),
       ]),
+      { providerId: "claude-code" },
     );
-    bb.providers.experimental_contributeEnvHealth("claude-code", () =>
-      proxiedHealth("claude"),
-    );
-    bb.providers.experimental_contributeEnv(
-      "codex",
+    ctx.on("providers/environmentHealth", () => proxiedHealth("claude"), {
+      providerId: "claude-code",
+    });
+    ctx.on(
+      "providers/environment",
       contributeFor("codex", async (token) => [
         {
           name: "CODEX_OPENAI_BASE_URL",
@@ -468,15 +463,16 @@ export function createAccountPoolPlugin(
           reason: "Account Pooler hub token for this machine",
         },
       ]),
+      { providerId: "codex" },
     );
-    bb.providers.experimental_contributeEnvHealth("codex", () =>
-      proxiedHealth("codex"),
-    );
-    bb.onDispose(async () => {
+    ctx.on("providers/environmentHealth", () => proxiedHealth("codex"), {
+      providerId: "codex",
+    });
+    ctx.effect(() => async () => {
       codexLogin.dispose();
       let timer: ReturnType<typeof setTimeout> | null = null;
       try {
-        const inspection = inspectDisableState(bb, operations);
+        const inspection = inspectDisableState(ctx, operations);
         const timeout = new Promise<typeof DISPOSE_INSPECTION_TIMEOUT>(
           (resolve) => {
             timer = setTimeout(
@@ -488,12 +484,12 @@ export function createAccountPoolPlugin(
         );
         const result = await Promise.race([inspection, timeout]);
         if (result === DISPOSE_INSPECTION_TIMEOUT) {
-          bb.log.debug("Account Pooler disable inspection timed out.");
+          ctx.log.debug("Account Pooler disable inspection timed out.");
           return;
         }
-        if (result !== null) bb.log.warn(result);
+        if (result !== null) ctx.log.warn(result);
       } catch (error) {
-        bb.log.debug(
+        ctx.log.debug(
           `Account Pooler disable inspection skipped: ${error instanceof Error ? error.message : String(error)}`,
         );
       } finally {
@@ -501,7 +497,7 @@ export function createAccountPoolPlugin(
       }
     });
     for (const route of ["/v1/messages", "/v1/messages/count_tokens"]) {
-      bb.http.route(
+      ctx.http.route(
         "POST",
         route,
         (context) => hub.handle(context.req.raw, "claude", route),
@@ -514,26 +510,26 @@ export function createAccountPoolPlugin(
       "/v1/images/edits",
       "/v1/alpha/search",
     ]) {
-      bb.http.route(
+      ctx.http.route(
         "POST",
         route,
         (context) => hub.handle(context.req.raw, "codex", route),
         { auth: "none" },
       );
     }
-    bb.http.route(
+    ctx.http.route(
       "GET",
       CLAUDE_MODELS_ROUTE,
       (context) => hub.handle(context.req.raw, "claude", CLAUDE_MODELS_ROUTE),
       { auth: "none" },
     );
-    bb.http.route(
+    ctx.http.route(
       "GET",
       "/v1/models",
       (context) => hub.handle(context.req.raw, "codex", "/v1/models"),
       { auth: "none" },
     );
-    bb.http.route(
+    ctx.http.route(
       "GET",
       AVAILABILITY_PATH,
       async (context) => {
@@ -549,7 +545,7 @@ export function createAccountPoolPlugin(
       },
       { auth: "none" },
     );
-    bb.http.route(
+    ctx.http.route(
       "GET",
       "/retry-availability",
       async (context) => {
@@ -567,22 +563,20 @@ export function createAccountPoolPlugin(
       },
       { auth: "none" },
     );
-    bb.http.route("HEAD", "/api/hello", () => helloResponse(), {
+    ctx.http.route("HEAD", "/api/hello", () => helloResponse(), {
       auth: "none",
     });
-    bb.background.service("hub", {
-      start: (signal) => hub.start(signal),
-    });
-  };
+    ctx.background.service("hub", ({ signal }) => hub.start(signal));
+  }
 }
 
 async function inspectDisableState(
-  bb: BbPluginApi,
+  ctx: PoolContext,
   operations: PoolOperations,
 ): Promise<string | null> {
-  const installed = await bb.sdk.plugins.list();
+  const installed = await ctx.plugins.list();
   const disabled =
-    installed.plugins.find((plugin) => plugin.id === bb.pluginId)?.enabled ===
+    installed.plugins.find((plugin) => plugin.id === ctx.pluginId)?.enabled ===
     false;
   if (!disabled) return null;
   const warnings = await operations.routedThreadsWithoutLocalLogin();

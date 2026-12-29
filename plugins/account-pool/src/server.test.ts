@@ -13,7 +13,7 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { createFakePluginHost, startPlugin } from "@get-bb/plugin/testing";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   accountSchema,
@@ -38,6 +38,11 @@ import {
   helloResponse,
   type AccountPoolPluginOptions,
 } from "./server.js";
+const testPool =
+  (...options: Parameters<typeof createAccountPoolPlugin>) =>
+  async (bb: ReturnType<typeof createFakePluginHost>["bb"]) => {
+    await startPlugin(createAccountPoolPlugin(...options), { bb });
+  };
 
 type UpstreamHandler = (
   request: IncomingMessage,
@@ -322,7 +327,7 @@ async function createFixture(args: {
   });
   const { claudeLogin, codexLogin, ...pluginOptions } = args.options ?? {};
   const logins: ExistingLogins = { claudeLogin, codexLogin };
-  const plugin = createAccountPoolPlugin({
+  const plugin = testPool({
     usageUrl: "data:application/json,{}",
     ...pluginOptions,
   });
@@ -465,6 +470,31 @@ async function movePoolToOtherAccount(
 
 const EMPTY_USAGE_URL = "data:application/json,{}";
 const CODEX_USAGE_STUB_URL = "https://usage.example/wham/usage";
+
+describe("Account Pool RPC names", () => {
+  it("still answers account.remove, routing.set, codexLogin.cancel and token.rotate", async () => {
+    const fixture = await createFixture({ upstreamUrl: "http://127.0.0.1:9" });
+    const { callRpc } = fixture.host.harness.behavior;
+    expect(
+      await callRpc("routing.set", { provider: "codex", enabled: false }),
+    ).toEqual({ provider: "codex", enabled: false });
+    expect(await callRpc("status.get", null)).toMatchObject({
+      routing: { codex: false },
+    });
+    expect(
+      await callRpc("codexLogin.cancel", {
+        sessionId: crypto.randomUUID(),
+      }),
+    ).toEqual({ cancelled: false });
+    await expect(
+      callRpc("token.rotate", { machine: "no-such-machine" }),
+    ).rejects.toThrow("no-such-machine");
+    expect(await callRpc("account.remove", { id: fixture.account.id })).toEqual(
+      { removed: true },
+    );
+    expect(await callRpc("account.list", null)).toEqual([]);
+  });
+});
 
 describe("Account Pool plugin routes", () => {
   async function routeFor(fixture: Fixture, pluginId: string) {
@@ -646,7 +676,7 @@ describe("Account Pool plugin", () => {
       cacheMissDebug: true,
       cacheMissMinTokens: 20_000,
     });
-    const plugin = createAccountPoolPlugin();
+    const plugin = testPool();
     await plugin(host.bb);
     expect(await host.bb.storage.kv.get("config")).toEqual(expected);
     expect(await host.harness.behavior.callRpc("config.get", null)).toEqual(
@@ -667,7 +697,7 @@ describe("Account Pool plugin", () => {
       dataDir,
       sdk: sdkStubs(),
     });
-    await createAccountPoolPlugin()(host.bb);
+    await testPool()(host.bb);
     cleanups.push(async () => {
       await host.harness.lifecycle.dispose();
       await fs.rm(dataDir, { recursive: true, force: true });
@@ -917,7 +947,7 @@ describe("Account Pool plugin", () => {
       anthropicUpstreamBaseUrl: upstream.url,
       codexUpstreamBaseUrl: upstream.url,
     });
-    await createAccountPoolPlugin({
+    await testPool({
       codexRefreshUrl: `${upstream.url}/oauth`,
       codexUsageUrl: `${upstream.url}/usage`,
       usageUrl: "data:application/json,{}",
@@ -1176,7 +1206,7 @@ describe("Account Pool plugin", () => {
     await host.bb.storage.kv.set("config", {
       codexUpstreamBaseUrl: "https://example.com",
     });
-    await createAccountPoolPlugin({
+    await testPool({
       fetch: upstreamFetch,
       codexUsageUrl: CODEX_USAGE_STUB_URL,
     })(host.bb);
@@ -1257,7 +1287,7 @@ describe("Account Pool plugin", () => {
     await seededTokens.forHost("host-gone");
     const goneTokenFile = path.join(secretDir, "hub-token-host-gone.json");
     await expect(fs.access(goneTokenFile)).resolves.toBeUndefined();
-    await createAccountPoolPlugin()(host.bb);
+    await testPool()(host.bb);
     cleanups.push(async () => {
       await host.harness.lifecycle.dispose();
       await fs.rm(dataDir, { recursive: true, force: true });
@@ -1356,7 +1386,7 @@ describe("Account Pool plugin", () => {
     const legacyFiles = await readFiles(legacyDir);
     expect(Object.keys(legacyFiles)).toHaveLength(4);
 
-    const plugin = createAccountPoolPlugin({
+    const plugin = testPool({
       usageUrl: "data:application/json,{}",
     });
     await plugin(host.bb);
@@ -1453,7 +1483,7 @@ describe("Account Pool plugin", () => {
     await host.bb.storage.kv.set("config", {
       anthropicUpstreamBaseUrl: upstream.url,
     });
-    await createAccountPoolPlugin()(host.bb);
+    await testPool()(host.bb);
     const service = host.harness.behavior.runService("hub");
     cleanups.push(async () => {
       service.controller.abort();
@@ -1480,6 +1510,7 @@ describe("Account Pool plugin", () => {
         hostId: "host-one",
       }),
     ).resolves.toBeNull();
+    await host.harness.behavior.runService("accounts").done;
     expect(host.harness.inspection.needsConfigurationMessages).toEqual([
       "Add and enable a Claude or Codex account with `bb pool account add`.",
     ]);
@@ -1651,7 +1682,7 @@ describe("Account Pool plugin", () => {
       dataDir,
       sdk: sdkStubs(),
     });
-    await createAccountPoolPlugin()(host.bb);
+    await testPool()(host.bb);
     cleanups.push(async () => {
       await host.harness.lifecycle.dispose();
       await fs.rm(dataDir, { recursive: true, force: true });
@@ -1790,7 +1821,7 @@ describe("Account Pool plugin", () => {
       dataDir,
       sdk: sdkStubs(),
     });
-    await createAccountPoolPlugin({
+    await testPool({
       oauthAuthorizeUrl: `${oauth.url}/authorize`,
       oauthTokenUrl: `${oauth.url}/token`,
       oauthProfileUrl: `${oauth.url}/profile`,
@@ -1949,7 +1980,7 @@ describe("Account Pool plugin", () => {
       dataDir,
       sdk: sdkStubs(),
     });
-    await createAccountPoolPlugin({
+    await testPool({
       codexAuthBaseUrl: auth.url,
       codexUsageUrl: EMPTY_USAGE_URL,
       usageUrl: "data:application/json,{}",
@@ -4971,7 +5002,7 @@ describe("Account Pool plugin", () => {
         await send("fallback");
         outage = false;
         host = await host.harness.lifecycle.reload(
-          createAccountPoolPlugin({
+          testPool({
             fetch: upstreamFetch,
             now: () => 1_800_000_000_000,
             usageUrl: EMPTY_USAGE_URL,
@@ -5051,7 +5082,7 @@ describe("Account Pool plugin", () => {
         now += idleMinutes * 60 * 1_000;
         if (reload) {
           host = await host.harness.lifecycle.reload(
-            createAccountPoolPlugin({
+            testPool({
               fetch: upstreamFetch,
               now: () => now,
               usageUrl: EMPTY_USAGE_URL,
@@ -7913,9 +7944,7 @@ describe("sequential pool recovery", () => {
     });
     spendingBlocked = true;
     expect(await send()).toBe(429);
-    host = await host.harness.lifecycle.reload(
-      createAccountPoolPlugin(options),
-    );
+    host = await host.harness.lifecycle.reload(testPool(options));
     const service = host.harness.behavior.runService("hub");
     cleanups.push(async () => {
       service.controller.abort();
@@ -8152,9 +8181,7 @@ describe("sequential pool recovery", () => {
       return response.status;
     };
     expect(await send()).toBe(200);
-    host = await host.harness.lifecycle.reload(
-      createAccountPoolPlugin(options),
-    );
+    host = await host.harness.lifecycle.reload(testPool(options));
     const service = host.harness.behavior.runService("hub");
     cleanups.push(async () => {
       service.controller.abort();
@@ -8798,7 +8825,7 @@ it("publishes an empty shared usage group before any accounts or settings are co
     throw new Error("An empty pool must not contact an upstream");
   });
   try {
-    await createAccountPoolPlugin({ fetch })(host.bb);
+    await testPool({ fetch })(host.bb);
     expect(
       host.harness.registrations.experimental_publishedRpcMethods.map(
         (entry) => entry.method,
@@ -8874,7 +8901,7 @@ describe("Account Pool nested proxy", () => {
     if (args.parentMode !== undefined) {
       await host.bb.storage.kv.set("config", { parentMode: args.parentMode });
     }
-    await createAccountPoolPlugin({
+    await testPool({
       usageUrl: "data:application/json,{}",
       availabilityTtlMs: 0,
       env:
@@ -9313,9 +9340,7 @@ it("serializes multi-account usage refreshes per provider on hub startup", async
   await addExistingAccount(fixture, "claude", { label: "third" });
   usageCalls = 0;
   maxInFlight = 0;
-  const host = await fixture.host.harness.lifecycle.reload(
-    createAccountPoolPlugin(options),
-  );
+  const host = await fixture.host.harness.lifecycle.reload(testPool(options));
   const service = host.harness.behavior.runService("hub");
   cleanups.push(async () => {
     service.controller.abort();

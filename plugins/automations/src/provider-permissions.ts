@@ -1,15 +1,8 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import type { AgentEnvironment, PermissionMode } from "./rpc-types.js";
+import type { Client, Providers } from "@get-bb/plugin";
+import type { AgentEnvironment, PermissionMode } from "./schemas.js";
 
-type ProviderPermissionApi = {
-  sdk: {
-    providers: Pick<BbPluginApi["sdk"]["providers"], "list">;
-  };
-};
-
-type ProviderRouting = NonNullable<
-  Parameters<ProviderPermissionApi["sdk"]["providers"]["list"]>[0]
->;
+export type ProviderReads = Pick<Client<typeof Providers>, "list">;
+type ProviderRouting = NonNullable<Parameters<ProviderReads["list"]>[0]>;
 
 export function providerRoutingForEnvironment(
   environment: AgentEnvironment,
@@ -24,12 +17,12 @@ export function providerRoutingForEnvironment(
 }
 
 export async function resolvePermissionMode(
-  bb: ProviderPermissionApi,
+  directory: ProviderReads,
   providerId: string,
   requested: PermissionMode | undefined,
   routing: ProviderRouting = {},
 ): Promise<PermissionMode> {
-  const providers = await bb.sdk.providers.list(routing);
+  const providers = await directory.list(routing);
   const provider = providers.find((candidate) => candidate.id === providerId);
   if (provider === undefined || provider.available === false) {
     throw new Error(`Provider ${providerId} is not available.`);

@@ -53,6 +53,65 @@ const enableResponse = (
     { status: status === "error" ? 422 : 200 },
   );
 
+describe("bb plugin graph", () => {
+  setupCommandOutputTestEnvironment();
+  it("filters explicit legacy dependencies by exact service key, not plugin id or entry style", async () => {
+    const { plugin } = (await enableResponse("running", null).json()) as {
+      plugin: Record<string, unknown>;
+    };
+    const context = {
+      state: "active",
+      requires: ["@bb/legacy", "@bb/cli"],
+      missing: [],
+      provides: [],
+    };
+    vi.mocked(fetch).mockResolvedValueOnce(
+      Response.json({
+        plugins: [
+          {
+            ...plugin,
+            id: "legacy",
+            context: { ...context, requires: ["provider:legacy"] },
+          },
+          { ...plugin, id: "old" },
+          { ...plugin, id: "consumer", context },
+        ],
+      }),
+    );
+    await runCommand(["plugin", "graph", "--legacy", "--json"], (program) =>
+      registerPluginCommands(program, () => "http://server"),
+    );
+    expect(
+      JSON.parse(collectLogPayloads(vi.mocked(console.log))[0] ?? ""),
+    ).toEqual({ nodes: [{ id: "consumer", ...context }] });
+  });
+  it("shows waiting services without leaking other installed plugin fields or legacy entries", async () => {
+    const { plugin } = (await enableResponse("degraded", null).json()) as {
+      plugin: Record<string, unknown>;
+    };
+    const context = {
+      state: "waiting",
+      requires: ["provider:todos"],
+      missing: ["provider:todos"],
+      provides: [],
+    };
+    vi.mocked(fetch).mockResolvedValueOnce(
+      Response.json({
+        plugins: [
+          { ...plugin, context },
+          { ...plugin, id: "legacy" },
+        ],
+      }),
+    );
+    await runCommand(["plugin", "graph", "--json"], (program) =>
+      registerPluginCommands(program, () => "http://server"),
+    );
+    expect(
+      JSON.parse(collectLogPayloads(vi.mocked(console.log))[0] ?? ""),
+    ).toEqual({ nodes: [{ id: "boom", ...context }] });
+  });
+});
+
 describe("bb plugin enable", () => {
   setupCommandOutputTestEnvironment();
 

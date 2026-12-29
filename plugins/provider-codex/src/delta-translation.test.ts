@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { experimental_REASONING_PRESENTATION as REASONING_PRESENTATION } from "@get-bb/plugin-sdk/provider-bridge";
-import { experimental_createDeltaAssembler as createDeltaAssembler } from "@get-bb/plugin-sdk/provider-bridge/testing";
+import { REASONING_PRESENTATION } from "@get-bb/plugin/provider-bridge";
+import { createDeltaAssembler } from "@get-bb/plugin/provider-bridge/testing";
 import type {
   DeltaAssembler,
   ThreadEvent,
-} from "@get-bb/plugin-sdk/provider-bridge/testing";
+} from "@get-bb/plugin/provider-bridge/testing";
 import type { ServerNotification as CodexServerNotification } from "./generated/codex-app-server/schema/ServerNotification.js";
 import type { RateLimitSnapshot } from "./generated/codex-app-server/schema/v2/RateLimitSnapshot.js";
 import type { Turn } from "./generated/codex-app-server/schema/v2/Turn.js";
@@ -446,6 +446,46 @@ describe("codex item translation", () => {
     expect(events).toMatchObject([]);
   });
 
+  it("shows a persistent sleep and wake as one interruptible tool call", () => {
+    const harness = createHarness();
+    const params = {
+      threadId: "t1",
+      turnId: "turn-1",
+      item: { type: "sleep", id: "sleep-1", durationMs: 60_000 },
+    } as const;
+    const started = harness.translate(
+      codexEvent("item/started", { ...params, startedAtMs: 0 }),
+    );
+    const id = harness.itemId("sleep-1");
+    expect(started).toMatchObject([
+      {
+        type: "item/started",
+        item: {
+          id,
+          type: "toolCall",
+          tool: "clock.sleep",
+          arguments: { duration_ms: 60_000 },
+          status: "pending",
+          presentation: { label: { pending: "Sleeping" } },
+        },
+      },
+    ]);
+
+    const completed = harness.translate(
+      codexEvent("item/completed", { ...params, completedAtMs: 500 }),
+    );
+    expect(completed).toMatchObject([
+      {
+        type: "item/completed",
+        item: {
+          id,
+          status: "completed",
+          presentation: { label: { completed: "Woke up" } },
+        },
+      },
+    ]);
+  });
+
   it("maps imageView items on start and completion", () => {
     const harness = createHarness();
     const started = harness.translate(
@@ -637,6 +677,23 @@ describe("codex item translation", () => {
           generation: {},
           tool_call: {},
           tool_response: {},
+        },
+      },
+    });
+
+    expect(events).toEqual([]);
+  });
+
+  it("ignores Codex thread read state changes", () => {
+    const harness = createHarness();
+    const events = harness.translate({
+      jsonrpc: "2.0",
+      method: "thread/readState/changed",
+      params: {
+        threadId: "t1",
+        readState: {
+          firstUnread: { type: "turn", turnId: "turn-1" },
+          revision: "b583efc9-57f1-4fd1-817e-3cffa47845e2",
         },
       },
     });

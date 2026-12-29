@@ -814,6 +814,9 @@ export function allThreadPendingInteractionsQueryKeyPrefix(): ThreadPendingInter
   return [THREAD_PENDING_INTERACTIONS_QUERY_KEY];
 }
 
+export function terminalSessionQueryKey(id: string) {
+  return ["terminalSession", id] as const;
+}
 export function terminalsQueryKey(
   scope: TerminalQueryScope,
 ): TerminalsQueryKey {
@@ -1194,6 +1197,10 @@ export function pluginListQueryKey(enabled: boolean) {
 
 export function pluginShellSummaryQueryKey() {
   return [PLUGIN_LIST_QUERY_KEY, "shell-summary"] as const;
+}
+
+export function pluginServicesQueryKey() {
+  return [PLUGIN_LIST_QUERY_KEY, "services"] as const;
 }
 
 export function allPluginListQueryKeyPrefix() {

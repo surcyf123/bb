@@ -130,6 +130,13 @@ const modeState = vi.hoisted(() => ({
   searchLoading: false,
   searchError: false,
 }));
+const startThreadOpenReads = vi.hoisted(() => vi.fn());
+
+vi.mock("@/hooks/queries/thread-queries", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/hooks/queries/thread-queries")>()),
+  startThreadOpenReads,
+}));
+
 const routeNavigateMock = vi.hoisted(() => vi.fn());
 const openThreadInSplitMock = vi.hoisted(() => vi.fn());
 
@@ -469,6 +476,7 @@ afterEach(() => {
   modeState.recentError = false;
   modeState.searchLoading = false;
   modeState.searchError = false;
+  startThreadOpenReads.mockReset();
   routeNavigateMock.mockReset();
   openThreadInSplitMock.mockReset();
   window.localStorage.clear();
@@ -483,6 +491,32 @@ describe("CommandPalette", () => {
     },
     focusedPaneId: "origin",
   };
+
+  it.each([false, true])(
+    "starts reads only on a committed desktop selection, before closing (compact: %s)",
+    async (compact) => {
+      modeState.activeRecents = [
+        makeThread("first"),
+        makeThread("second", { updatedAt: 1 }),
+      ];
+      renderPalette({ compact });
+      await openThreadSearch();
+      await screen.findByRole("option", { name: /Title first/ });
+      fireEvent.keyDown(searchField(), { key: "ArrowDown" });
+      expect(startThreadOpenReads).not.toHaveBeenCalled();
+      fireEvent.keyDown(searchField(), { key: "Enter" });
+      if (compact) {
+        expect(startThreadOpenReads).not.toHaveBeenCalled();
+      } else {
+        expect(routeNavigateMock).not.toHaveBeenCalled();
+        expect(startThreadOpenReads).toHaveBeenCalledExactlyOnceWith(
+          expect.any(QueryClient),
+          "second",
+        );
+      }
+      await waitFor(() => expect(routeNavigateMock).toHaveBeenCalledOnce());
+    },
+  );
 
   it.each(["click", "Control", "Meta"])(
     "opens only the selected result in a split with %s",
@@ -1974,6 +2008,65 @@ describe("CommandPalette", () => {
     ).toBeNull();
     act(() => resetPluginThreadRowStatusesForTest());
     expect(within(row).queryByRole("img")).toBeNull();
+  });
+
+  it("reveals the whole matched phrase when only its first word fits", async () => {
+    const text =
+      "Can you review the article on exporting dashboard data to a spreadsheet?";
+    const start = text.indexOf("dashboard");
+    modeState.searchResponse = {
+      active: {
+        total: 1,
+        totalCapped: false,
+        results: [
+          {
+            thread: makeThread("help"),
+            matches: [
+              {
+                sourceKind: "user_message",
+                text,
+                sourceSeq: 12,
+                highlightRanges: [
+                  { start, end: start + 9 },
+                  { start: start + 10, end: start + 14 },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      archived: { total: 0, totalCapped: false, results: [] },
+    };
+    renderPalette();
+    await openThreadSearch();
+    const rect = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.matches("[data-palette-thread-excerpt]"))
+          return new DOMRect(0, 0, 360, 16);
+        if (this.matches("mark"))
+          return this.textContent === "dashboard"
+            ? new DOMRect(270, 0, 70, 16)
+            : new DOMRect(344, 0, 30, 16);
+        return new DOMRect();
+      });
+    try {
+      fireEvent.change(screen.getByRole("combobox"), {
+        target: { value: "dashboard data" },
+      });
+      const excerpt = screen
+        .getByRole("option")
+        .querySelector("[data-palette-thread-excerpt]");
+      expect(excerpt?.textContent).toMatch(/^….*dashboard data/);
+      expect(
+        Array.from(
+          excerpt?.querySelectorAll("mark") ?? [],
+          (mark) => mark.textContent,
+        ),
+      ).toEqual(["dashboard", "data"]);
+    } finally {
+      rect.mockRestore();
+    }
   });
 
   it("opens an archived message match with its anchor", async () => {

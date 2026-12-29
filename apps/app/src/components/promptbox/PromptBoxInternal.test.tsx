@@ -1955,6 +1955,38 @@ describe("ComposerBox submit shortcuts", () => {
     }
   });
 
+  it("submits Android Control+Enter on a coarse pointer without a secondary action", () => {
+    onTestFinished(mockPointerCoarse(true));
+    onTestFinished(
+      mockNavigatorIdentity({
+        userAgent:
+          "Mozilla/5.0 (Linux; Android 15; Pixel Tablet) " +
+          "AppleWebKit/537.36 Chrome/140.0.0.0 Safari/537.36",
+        vendor: "Google Inc.",
+        platform: "Linux armv8l",
+        maxTouchPoints: 5,
+      }),
+    );
+
+    const onSubmit = vi.fn();
+    render(
+      <ControlledComposerBox
+        {...createPromptBoxProps({ value: "Follow up", onSubmit })}
+      />,
+    );
+
+    const editor = getPromptEditorElement();
+    act(() => editor.focus());
+    const wasNotCanceled = fireEvent.keyDown(editor, {
+      key: "Enter",
+      code: "Enter",
+      ctrlKey: true,
+    });
+
+    expect(onSubmit).toHaveBeenCalledOnce();
+    expect(wasNotCanceled).toBe(false);
+  });
+
   it("keeps software code=Enter as a newline on an Android coarse pointer", async () => {
     const restoreMatchMedia = mockPointerCoarse(true);
     const restoreNavigator = mockNavigatorIdentity({
@@ -4346,6 +4378,42 @@ describe("ComposerBox mention triggers", () => {
     expect(
       promptEditor.querySelector("img:not(.ProseMirror-separator)"),
     ).toBeNull();
+  });
+
+  it("offers a second file mention after picking one before existing whitespace", async () => {
+    const { changes } = renderPromptBox("Compare before merging", {
+      mentionSuggestions: ["App.tsx", "Login.tsx"].map((name) => ({
+        kind: "path",
+        source: "workspace",
+        entryKind: "file",
+        name,
+        path: `src/${name}`,
+        replacement: `src/${name}`,
+      })),
+    });
+    await waitForPromptFocus();
+    const editor = (getPromptEditorElement() as TiptapEditorHTMLElement).editor;
+    if (!editor) throw new Error("Composer editor is missing");
+
+    act(() => {
+      editor.commands.setTextSelection("Compare".length + 1);
+      editor.commands.insertContent(" @app");
+    });
+    fireEvent.mouseDown(await screen.findByTitle("Folder: src/App.tsx"));
+    await act(
+      () =>
+        new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
+    );
+    expect(typeaheadMenu()).toBeNull();
+
+    act(() => {
+      editor.commands.insertContent(" and @log");
+    });
+    fireEvent.mouseDown(await screen.findByTitle("Folder: src/Login.tsx"));
+    expect(latestValue(changes)).toBe(
+      "Compare @src/App.tsx and @src/Login.tsx before merging",
+    );
+    expect(latestChange(changes)?.mentions).toHaveLength(2);
   });
 
   it("keeps path-first mention results in keyboard navigation order", async () => {

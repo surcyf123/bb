@@ -1,9 +1,6 @@
-import { useEffect, useRef, useState } from "react";
-import {
-  definePluginApp,
-  useRpc,
-  type StandardSchemaV1InferOutput,
-} from "@get-bb/plugin-sdk/app";
+import { Shell } from "@get-bb/plugin";
+import { definePlugin, useObserve } from "@get-bb/plugin/app";
+import { createSettingsModel, type SettingsModel } from "./model.js";
 import { Checkbox } from "@/components/ui/checkbox";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import {
@@ -12,93 +9,11 @@ import {
   SettingsListMessage,
 } from "@/components/ui/settings-section";
 import { Switch } from "@/components/ui/switch";
-import type { keepAwakeRpcContract } from "./server.js";
+import { KeepAwake } from "./configuration.js";
 
-type ConfigurationView = StandardSchemaV1InferOutput<
-  (typeof keepAwakeRpcContract)["getConfiguration"]["output"]
->;
-type PersistedConfiguration = Pick<ConfigurationView, "enabled" | "selection">;
-type SaveState = "idle" | "saving" | "saved" | "error";
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function persistedConfiguration(
-  view: ConfigurationView,
-): PersistedConfiguration {
-  return { enabled: view.enabled, selection: view.selection };
-}
-
-function KeepAwakeSettings() {
-  const rpc = useRpc<typeof keepAwakeRpcContract>();
-  const [view, setView] = useState<ConfigurationView | null>(null);
-  const [saveState, setSaveState] = useState<SaveState>("idle");
-  const [error, setError] = useState<string | null>(null);
-  const activeRef = useRef(true);
-  const viewRef = useRef<ConfigurationView | null>(null);
-  const confirmedRef = useRef<ConfigurationView | null>(null);
-  const latestRevisionRef = useRef(0);
-  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
-
-  useEffect(() => {
-    let loading = true;
-    activeRef.current = true;
-    void rpc
-      .call("getConfiguration")
-      .then((configuration) => {
-        if (!loading || !activeRef.current) return;
-        viewRef.current = configuration;
-        confirmedRef.current = configuration;
-        setView(configuration);
-        setSaveState("saved");
-      })
-      .catch((loadError: unknown) => {
-        if (!loading || !activeRef.current) return;
-        setError(errorMessage(loadError));
-        setSaveState("error");
-      });
-    return () => {
-      loading = false;
-      activeRef.current = false;
-    };
-  }, [rpc]);
-
-  function updateConfiguration(
-    update: (current: ConfigurationView) => ConfigurationView,
-  ): void {
-    const current = viewRef.current;
-    if (current === null) return;
-    const next = update(current);
-    const revision = latestRevisionRef.current + 1;
-    latestRevisionRef.current = revision;
-    viewRef.current = next;
-    setView(next);
-    setError(null);
-    setSaveState("saving");
-
-    const operation = saveQueueRef.current.then(async () => {
-      const saved = await rpc.call(
-        "setConfiguration",
-        persistedConfiguration(next),
-      );
-      confirmedRef.current = saved;
-      if (!activeRef.current || latestRevisionRef.current !== revision) return;
-      viewRef.current = saved;
-      setView(saved);
-      setSaveState("saved");
-    });
-    saveQueueRef.current = operation.catch((saveError: unknown) => {
-      if (!activeRef.current || latestRevisionRef.current !== revision) return;
-      const confirmed = confirmedRef.current;
-      if (confirmed !== null) {
-        viewRef.current = confirmed;
-        setView(confirmed);
-      }
-      setError(errorMessage(saveError));
-      setSaveState("error");
-    });
-  }
+function KeepAwakeSettings({ model }: { model: SettingsModel }) {
+  const { view, saveState, error } = useObserve(model);
+  const { updateConfiguration } = model;
 
   function selectMode(mode: "all" | "selected"): void {
     updateConfiguration((current) => {
@@ -257,9 +172,16 @@ function KeepAwakeSettings() {
   );
 }
 
-export default definePluginApp((app) => {
-  app.slots.settingsSection({
-    id: "configuration",
-    component: KeepAwakeSettings,
-  });
+export default definePlugin({
+  inject: [Shell, KeepAwake],
+  apply(ctx) {
+    const model = createSettingsModel(
+      ctx.keepAwake.configuration(),
+      ctx.keepAwake,
+    );
+    ctx.shell.settingsSection.add({
+      id: "configuration",
+      component: () => <KeepAwakeSettings model={model} />,
+    });
+  },
 });

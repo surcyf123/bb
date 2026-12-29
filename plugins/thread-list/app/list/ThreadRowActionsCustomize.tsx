@@ -22,10 +22,9 @@ import {
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
 import {
-  experimental_Icon as RegisteredIcon,
-  experimental_useThreadActionRegistrations,
-  type PluginThreadActionRegistrationInfo,
-} from "@get-bb/plugin-sdk/app";
+  Icon as RegisteredIcon,
+  useThreadActionRegistrations,
+} from "@get-bb/plugin/experimental-ui";
 import { THREAD_ROW_ACTION_LIMIT } from "../../shared/preferences.js";
 import { arrayMove } from "../model/array-move.js";
 import { threadRowActionsAtom } from "../preferences/atoms.js";
@@ -91,7 +90,7 @@ export function ThreadRowActionsEditor({
   onDone: (restoreFocus: boolean) => void;
 }) {
   const [enabled, setEnabled] = useAtom(threadRowActionsAtom);
-  const registrations = experimental_useThreadActionRegistrations();
+  const registrations = useThreadActionRegistrations();
   const slots = getRowActionSlots(enabled);
   const groupRef = useRef<HTMLDivElement>(null);
   const focusSlot = useRef<number | null>(null);
@@ -135,7 +134,11 @@ export function ThreadRowActionsEditor({
       role="group"
       aria-label="Row actions"
       {...{ [CUSTOMIZE_ATTRIBUTE]: "" }}
-      className="relative z-10 flex shrink-0 items-center gap-1 pr-0.5"
+      className={cn(
+        "relative z-10 flex shrink-0 items-center gap-1 pr-0.5",
+        "@max-[14rem]/row-actions:absolute @max-[14rem]/row-actions:inset-y-0 @max-[14rem]/row-actions:right-0",
+        "@max-[14rem]/row-actions:z-[31] @max-[14rem]/row-actions:rounded-r-md @max-[14rem]/row-actions:[background:inherit]",
+      )}
       onClick={(event) => event.stopPropagation()}
       onClickCapture={onClickCapture}
       onKeyDown={(event) => finishOnEscape(event, onDone)}
@@ -170,7 +173,7 @@ export function ThreadRowActionsEditor({
         type="button"
         size="sm"
         aria-label="Done"
-        className="ml-0.5 h-6 shrink-0 gap-0.5 rounded-md px-1.5 text-xs font-normal focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-background/60 max-md:pointer-coarse:size-8 max-md:pointer-coarse:px-0"
+        className="ml-0.5 h-6 shrink-0 gap-0.5 rounded-md px-1.5 text-xs font-normal focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-background/60 @max-[10rem]/row-actions:w-6 @max-[10rem]/row-actions:px-0 max-md:pointer-coarse:size-8 max-md:pointer-coarse:px-0"
         onClick={() => onDone(true)}
       >
         <Icon
@@ -178,7 +181,9 @@ export function ThreadRowActionsEditor({
           className="size-3 max-md:pointer-coarse:size-4"
           aria-hidden
         />
-        <span className="max-md:pointer-coarse:hidden">Done</span>
+        <span className="@max-[10rem]/row-actions:hidden max-md:pointer-coarse:hidden">
+          Done
+        </span>
       </Button>
     </div>
   );
@@ -228,7 +233,7 @@ function RowActionSlotPicker({
 }: {
   index: number;
   value: RowActionSlot;
-  registrations: readonly PluginThreadActionRegistrationInfo[];
+  registrations: ReturnType<typeof useThreadActionRegistrations>;
   reorderDisabled: boolean;
   onChange: (value: RowActionSlot) => boolean;
 }) {

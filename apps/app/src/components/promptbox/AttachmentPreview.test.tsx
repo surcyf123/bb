@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 
 import {
+  act,
   cleanup,
+  renderHook,
   fireEvent,
   render as renderWithoutHost,
 } from "@testing-library/react";
@@ -10,8 +12,17 @@ import {
   clearLocalAttachmentPreviews,
   registerLocalAttachmentPreview,
 } from "@/lib/attachment-local-previews";
+import { getPromptDraftAccessor } from "@/hooks/usePromptDraftStorage";
+import { useDraftAttachmentUploads } from "@/components/thread/composer/useComposerAttachmentUploads";
+import { createDeferredPromise } from "@bb/test-helpers";
+import type { PromptDraftAttachment } from "@bb/client-core";
 import { loadAttachmentPreview } from "@/test/fixtures/composer-plugin-modules";
 import { ComposerRendererTestHost } from "@/test/fixtures/composer-renderer";
+
+const upload = vi.hoisted(() => vi.fn());
+vi.mock("@/hooks/mutations/project-mutations", () => ({
+  useUploadPromptAttachment: () => ({ mutateAsync: upload }),
+}));
 
 vi.mock("@/hooks/usePromptMentions", async () =>
   (await import("@/test/fixtures/composer-search")).fakePromptMentionsModule(),
@@ -59,8 +70,8 @@ describe("AttachmentPreview", () => {
     const file = new File(["image"], "pending.png", { type: "image/png" });
     const props = {
       attachments: [],
-      expandedImageIndex: null,
-      onExpandedImageIndexChange: vi.fn(),
+      expandedImagePath: null,
+      onExpandedImagePathChange: vi.fn(),
     };
     const { getByRole, queryByRole, rerender } = render(
       <AttachmentPreview
@@ -80,6 +91,65 @@ describe("AttachmentPreview", () => {
     expect(revoked).toEqual(["blob:local-1"]);
   });
 
+  it.each(["proj", "other"])(
+    "keeps screenshots in pick order when the second finishes first (second project: %s)",
+    async (secondProject) => {
+      const draft = getPromptDraftAccessor({
+        kind: "plugin-follow-up",
+        key: "shots",
+      });
+      const { result, rerender } = renderHook(
+        (projectId) => useDraftAttachmentUploads({ draft, projectId }),
+        { initialProps: "proj" },
+      );
+      const first = createDeferredPromise<PromptDraftAttachment>();
+      const shot = (name: string): PromptDraftAttachment => ({
+        type: "localImage",
+        name,
+        path: "uploads/" + name,
+      });
+      const a = shot("a.png");
+      const b = shot("b.png");
+      const attach = (name: string) =>
+        result.current.handleAttachFiles([
+          new File(["image"], name, { type: "image/png" }),
+        ]);
+      upload.mockReturnValueOnce(first.promise).mockResolvedValueOnce(b);
+      let pending: Promise<PromptDraftAttachment[]>;
+      act(() => {
+        pending = attach(a.name);
+      });
+      rerender(secondProject);
+      await act(async () => {
+        await attach(b.name);
+      });
+      expect(upload).toHaveBeenLastCalledWith({
+        projectId: secondProject,
+        file: expect.objectContaining({ name: b.name }),
+      });
+      const { getByRole } = render(
+        <AttachmentPreview
+          attachments={draft.getCurrent().attachments}
+          pendingUploads={result.current.pendingUploads}
+          expandedImagePath={null}
+          onExpandedImagePathChange={vi.fn()}
+        />,
+      );
+      const uploading = getByRole("status", { name: "Uploading a.png" });
+      const ready = getByRole("button", { name: "b.png" });
+      expect(
+        uploading.compareDocumentPosition(ready) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      await act(async () => {
+        first.resolve(a);
+        expect(await pending).toEqual([a]);
+      });
+      expect(draft.getCurrent().attachments).toEqual([a, b]);
+      draft.clear();
+    },
+  );
+
   it("keeps upload feedback in the collapsed composer and releases previews on unmount", () => {
     const props = {
       attachments: [],
@@ -89,8 +159,8 @@ describe("AttachmentPreview", () => {
           file: new File(["image"], "pending.png", { type: "image/png" }),
         },
       ],
-      expandedImageIndex: null,
-      onExpandedImageIndexChange: vi.fn(),
+      expandedImagePath: null,
+      onExpandedImagePathChange: vi.fn(),
     };
     const { getByRole, rerender, unmount } = render(
       <AttachmentPreview {...props} compact />,
@@ -161,8 +231,8 @@ describe("AttachmentPreview", () => {
             sizeBytes: 3,
           },
         ]}
-        expandedImageIndex={null}
-        onExpandedImageIndexChange={() => {}}
+        expandedImagePath={null}
+        onExpandedImagePathChange={() => {}}
         onRemoveAttachment={onRemoveAttachment}
       />,
     );
@@ -199,8 +269,8 @@ describe("AttachmentPreview", () => {
             sizeBytes: 3,
           },
         ]}
-        expandedImageIndex={null}
-        onExpandedImageIndexChange={() => {}}
+        expandedImagePath={null}
+        onExpandedImagePathChange={() => {}}
         onRemoveAttachment={onRemoveAttachment}
       />,
     );

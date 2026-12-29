@@ -1,3 +1,11 @@
+export { appRealtime } from "./channels.js";
+export { appActions, scopeAppActions } from "./app-actions.js";
+export { createClientRegistry } from "./client-services.js";
+export type {
+  CollectedAppSlot,
+  AppSlotDeclaration,
+  CreateAppOutlet,
+} from "./app-slots.js";
 export {
   type ExperimentalSidebarFooterCommandKind,
   type ExperimentalSidebarFooterRuntimeSnapshot,
