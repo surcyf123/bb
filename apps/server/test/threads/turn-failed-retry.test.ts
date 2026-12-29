@@ -1317,7 +1317,7 @@ describe("pooled provider retry integration", () => {
         now: () => number;
         env: NodeJS.ProcessEnv;
         fetch: typeof fetch;
-      }) => Parameters<typeof startPlugin>[0] =
+      }) => (bb: typeof pool.bb) => Promise<void> =
         poolModule.createAccountPoolPlugin;
       const retryModule = await import(
         new URL("../../../../plugins/provider-retry/server.ts", import.meta.url)
@@ -1392,7 +1392,7 @@ describe("pooled provider retry integration", () => {
               },
             ),
         });
-        await startPlugin(poolEntry, { bb: pool.bb });
+        await poolEntry(pool.bb);
         await pool.harness.behavior.callRpc("account.add", {
           provider: "claude",
           apiKey: "test-account",
