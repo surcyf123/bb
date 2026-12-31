@@ -647,7 +647,7 @@ function buildMessageRows(
           status: message.status,
           callId: message.callId,
           command: message.command,
-          description: message.description,
+          description: message.description ?? null,
           cwd: message.cwd,
           source: message.source,
           output: message.output,

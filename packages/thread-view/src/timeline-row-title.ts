@@ -479,7 +479,8 @@ function mapExecutionTitle(row: TimelineExecutionWorkRow): TimelineTitle {
     return explorationTitle;
   }
   if (status !== "waiting" && status !== "denied") {
-    if (isCommand && row.description !== null) {
+    // Truthy: a row without the field, or with "", takes the command fallback.
+    if (isCommand && row.description) {
       return describedCommandTitle(row, row.description, status);
     }
     if (!isCommand && row.presentation) {

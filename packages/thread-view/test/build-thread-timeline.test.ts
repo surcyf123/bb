@@ -915,6 +915,44 @@ describe("buildThreadTimelineFromEvents", () => {
     },
   );
 
+  it("always gives command rows a string-or-null description on the wire", () => {
+    const event = createTimelineEventFactory({ threadId: "thread-1" });
+    const command = "pnpm test";
+    const live = [
+      event.turnStarted({ turnId: "turn-1" }),
+      event.commandStarted({ itemId: "plain", command }),
+      event.commandStarted({
+        itemId: "described",
+        command,
+        description: "Run the tests",
+      }),
+    ];
+    const settled = [
+      ...live,
+      event.commandCompleted({ itemId: "plain", command, exitCode: 0 }),
+      event.commandCompleted({ itemId: "described", command, exitCode: 0 }),
+      event.turnCompleted({ turnId: "turn-1" }),
+    ];
+    for (const [events, status] of [
+      [live, "active"],
+      [settled, "idle"],
+    ] as const) {
+      // Rows reach the client as JSON, which drops undefined-valued fields.
+      const rows = workRowsOfKind(
+        JSON.parse(
+          JSON.stringify(buildTimelineRows(fromRows([...events]), status)),
+        ) as TimelineRow[],
+        "command",
+      );
+      expect(
+        rows.map((row) => [row.callId, "description" in row, row.description]),
+      ).toEqual([
+        ["plain", true, null],
+        ["described", true, "Run the tests"],
+      ]);
+    }
+  });
+
   it("builds the same timeline with or without held-turn main-run updates", () => {
     const build = (withMainRun: boolean) => {
       const event = createTimelineEventFactory({ threadId: "thread-1" });
