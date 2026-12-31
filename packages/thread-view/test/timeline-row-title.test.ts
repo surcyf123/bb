@@ -948,4 +948,30 @@ describe("buildTimelineRowTitle reasoning rows", () => {
     );
     expect(completed.plain).toBe("Thought (3s)");
   });
+
+  it("falls back to the command when a command row has no description field", () => {
+    const fallback = "Ran pnpm exec turbo run test --filter=@bb/app (2s)";
+    const { description: _description, ...rest } = {
+      ...commandRow(),
+      startedAt: 100,
+    };
+    // A live row decoded from JSON whose producer omitted the field.
+    const omitted = rest as TimelineCommandWorkRow;
+    expect(buildTimelineRowTitle(omitted, DEFAULT_OPTIONS).plain).toBe(
+      fallback,
+    );
+    // Restored rows carry an explicit null.
+    expect(
+      buildTimelineRowTitle(
+        { ...commandRow(), startedAt: 100, description: null },
+        DEFAULT_OPTIONS,
+      ).plain,
+    ).toBe(fallback);
+    expect(
+      buildTimelineRowTitle(
+        { ...commandRow(), startedAt: 100, description: "Run the app tests" },
+        DEFAULT_OPTIONS,
+      ).plain,
+    ).toBe("Run the app tests (2s)");
+  });
 });
